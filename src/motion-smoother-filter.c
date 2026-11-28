@@ -1096,9 +1096,9 @@ static void log_stats(struct msm *s, uint64_t now)
 			s->overload_limit = true;
 			s->reinit = true;
 			obs_log(LOG_WARNING,
-				"[%s] The optical flow can't keep up at motion analysis width %u (OBS waited %.1f ms per "
-				"frame and was losing frames). Using width %d instead. To avoid this, set Motion "
-				"analysis width to 1280, or use a coarser Motion detail or a faster Optical flow quality.",
+				"[%s] The optical flow can't keep up at optical flow width %u (OBS waited %.1f ms per "
+				"frame and was losing frames). Using width %d instead. To avoid this, set Optical "
+				"flow resolution (width) to 1280, or use a coarser Motion detail or a faster Optical flow quality.",
 				obs_source_get_name(s->context), s->fw, avg_wait, OVERLOAD_W);
 		}
 	} else {
