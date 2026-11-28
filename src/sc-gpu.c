@@ -509,8 +509,11 @@ struct sc_gpu *sc_gpu_create(void *d3d11_device, void *gray_tex, void *thumb_tex
 	    !cu_ok(g, g->cu.cuGraphicsD3D11RegisterResource(&g->res[1], thumb_tex, CU_GRAPHICS_REGISTER_FLAGS_NONE),
 		   "register thumbnail texture"))
 		goto done;
-#ifdef FG_DEV_TOOLS
-	g->want_cost = true; /* development builds collect NVIDIA's matching cost for tuning */
+#ifdef FG_COLLECT_COST
+	/* NVIDIA's matching cost, for study only. Measured on an RTX 4070 Ti while streaming: it
+	 * made the GPU work late more often (ready on time 72% -> 53% of frames) and its map did
+	 * not single out the broken spots (fire, shields), so it is not used. */
+	g->want_cost = true;
 #endif
 	bool flow_ok = init_flow(g, q);
 	if (!flow_ok && g->want_cost) {

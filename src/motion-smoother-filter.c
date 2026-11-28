@@ -1249,7 +1249,10 @@ static bool collect_pending(struct msm *s)
 			if (cut)
 				s->n_cuts++;
 			sl->cons = (float)cons;
-			sl->frame_bad = 0.0f;
+			/* Almost nothing agrees (a scene cut, or motion too chaotic to track): if this
+			 * pair is still filled (Fill only does that), show a plain blend, never frames
+			 * warped along meaningless motion. */
+			sl->frame_bad = cut ? 1.0f : 0.0f;
 			if (!cut) {
 				if (s->rel_n >= 5) { /* compare with the recent normal (median) */
 					float tmp[RELIABILITY_HIST];
