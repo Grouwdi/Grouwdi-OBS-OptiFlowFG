@@ -18,6 +18,31 @@ FPS, but now every one of those frames moves.
 
 ---
 
+## See the difference
+
+![Without the plugin the capture card shows the same frame twice; with it, a generated in-between frame takes its place](docs/images/before-after-running.gif)
+
+Star Wars Jedi: Survivor, captured at 60 FPS and slowed down so each frame is visible. Without
+the plugin, the capture card shows the same picture twice (the stutter). With it, a generated
+in-between frame takes its place, so the motion keeps going.
+
+![Real frame, in-between frame and next real frame, without and with the plugin](docs/images/before-after-running.jpg)
+
+<details>
+<summary>Another example: running with the lightsaber</summary>
+
+![Saber example, without and with the plugin](docs/images/before-after-saber.gif)
+
+![Saber example as still frames](docs/images/before-after-saber.jpg)
+
+</details>
+
+These frames were made with the upcoming 1.1 release. Very fast camera swings and glowing
+effects (like the blue beam in the sky above) can't always be tracked; those parts get a soft
+blend instead of sharp detail, for that one frame.
+
+---
+
 ## Why I made this
 
 I'm very picky about my stream quality. With Twitch and Kick limiting how much bandwidth we
