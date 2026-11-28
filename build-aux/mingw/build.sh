@@ -47,6 +47,8 @@ sed -e "s/@CMAKE_PROJECT_NAME@/$NAME/; s/@CMAKE_PROJECT_VERSION@/$VERSION/" \
 # Windows version resource
 # Windows wants a four-part numeric version: 1.0 -> 1,0,0 (the template adds the last ,0)
 IFS=. read -r V1 V2 V3 _ <<< "$VERSION"
+# test-build letters (1.1g) aren't allowed there: keep only the digits (1.1g -> 1,1,0)
+V1=${V1//[!0-9]/}; V2=${V2//[!0-9]/}; V3=${V3//[!0-9]/}
 VERSION_COMMAS="${V1:-0},${V2:-0},${V3:-0}"
 sed -e "s/@NAME@/$NAME/g; s/@VERSION@/$VERSION/g; s/@VERSION_COMMAS@/$VERSION_COMMAS/g" \
     "$HERE/version.rc.in" > "$B/version.rc"
