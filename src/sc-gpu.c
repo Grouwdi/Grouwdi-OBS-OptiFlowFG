@@ -2,7 +2,7 @@
  * Grouwdi-OBS-OptiFlowFG - NVIDIA optical flow on OBS's Direct3D 11 device. See sc-gpu.h.
  *
  * CUDA declarations: FFmpeg nv-codec-headers (third_party/ffnvcodec), the same
- * ones OBS's own NVENC plugin uses. Optical flow: NVIDIA Optical Flow API 2.0
+ * ones OBS's own NVENC plugin uses. Optical flow: NVIDIA Optical Flow API 5.0
  * headers (third_party/nvof). Nothing is linked at build time; both DLLs are
  * part of the NVIDIA display driver and loaded with LoadLibrary.
  *
@@ -20,10 +20,6 @@
 #include <dxgi.h>
 
 #include <ffnvcodec/dynlink_cuda.h>
-/* nvOpticalFlowCommon.h declares "struct NV_OF_ROI_RECT" but then uses
- * "NV_OF_ROI_RECT *" without the struct keyword, which only compiles as C++.
- * This forward typedef makes it valid C without modifying NVIDIA's header. */
-typedef struct NV_OF_ROI_RECT NV_OF_ROI_RECT;
 #include <nvOpticalFlowCuda.h>
 
 #include <stdarg.h>
@@ -132,6 +128,12 @@ struct sc_gpu {
 	NvOFGPUBufferHandle in[2];            /* two input slots, CUarray */
 	NvOFGPUBufferHandle out_fwd, out_bwd; /* CUdeviceptr */
 	/* NVIDIA's own matching cost per vector (8-bit, lower = better match); optional */
+	/* API 5.0 (driver R525+): both directions from one call, which also lets the engine use
+	 * the previous pair's motion as a starting point (temporal hints) */
+	bool api5;      /* the driver accepted API 5.0 */
+	bool both;      /* one call returns forward and backward flow */
+	bool hints;     /* temporal hints wanted (only used with both) */
+	bool last_new;  /* the previous submit's frame was new content (its flow is a useful hint) */
 	bool want_cost, cost;
 	NvOFGPUBufferHandle cost_fwd, cost_bwd;
 	uint32_t cost_stride;
@@ -176,6 +178,9 @@ struct sc_gpu {
 
 	char err[256];
 };
+
+/* what the next sc_gpu_create asks for (see sc_gpu_prefer) */
+static bool g_pref_both = true, g_pref_hints = true;
 
 static void set_err(struct sc_gpu *g, const char *fmt, ...)
 {
@@ -262,8 +267,14 @@ static bool load_libs(struct sc_gpu *g)
 		set_err(g, "nvofapi64.dll is missing NvOFAPICreateInstanceCuda");
 		return false;
 	}
+	/* Newest API first. 5.0 only adds fields at the end of the 2.0 structures, so a driver
+	 * that only knows 2.0 is asked for 2.0 and never looks at the new fields. */
 	memset(&g->of, 0, sizeof(g->of));
-	return of_ok(g, create(NV_OF_API_VERSION, &g->of), "API instance");
+	g->api5 = create(NV_OF_API_VERSION, &g->of) == NV_OF_SUCCESS;
+	if (g->api5)
+		return true;
+	memset(&g->of, 0, sizeof(g->of));
+	return of_ok(g, create((uint32_t)((2 << 4) | 0), &g->of), "API instance");
 }
 
 static bool create_context(struct sc_gpu *g, ID3D11Device *dev)
@@ -388,6 +399,11 @@ static bool init_flow(struct sc_gpu *g, enum sc_gpu_quality q)
 	ip.hPrivData = NULL;
 	ip.disparityRange = NV_OF_STEREO_DISPARITY_RANGE_UNDEFINED;
 	ip.enableRoi = NV_OF_FALSE;
+	if (g->api5) {
+		ip.predDirection = g->both ? NV_OF_PRED_DIRECTION_BOTH : NV_OF_PRED_DIRECTION_FORWARD;
+		ip.enableGlobalFlow = NV_OF_FALSE;
+		ip.inputBufferFormat = NV_OF_BUFFER_FORMAT_GRAYSCALE8;
+	}
 	if (!of_ok(g, g->of.nvOFInit(g->hof, &ip), "init"))
 		return false;
 
@@ -515,7 +531,16 @@ struct sc_gpu *sc_gpu_create(void *d3d11_device, void *gray_tex, void *thumb_tex
 	 * not single out the broken spots (fire, shields), so it is not used. */
 	g->want_cost = true;
 #endif
+	g->both = g->api5 && g_pref_both;
+	g->hints = g->both && g_pref_hints;
 	bool flow_ok = init_flow(g, q);
+	if (!flow_ok && g->both) {
+		/* this GPU or driver won't do both directions in one call: two calls, as before */
+		free_flow(g);
+		g->err[0] = 0;
+		g->both = g->hints = false;
+		flow_ok = init_flow(g, q);
+	}
 	if (!flow_ok && g->want_cost) {
 		/* this GPU or driver has no 8-bit cost output: carry on without it */
 		free_flow(g);
@@ -894,14 +919,25 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 		in.referenceFrame = g->in[g->cur];
 		out.outputBuffer = g->out_fwd;
 		out.outputCostBuffer = g->cost ? g->cost_fwd : NULL;
-		if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (forward)"))
-			goto done;
-		in.inputFrame = g->in[g->cur];
-		in.referenceFrame = g->in[g->ref];
-		out.outputBuffer = g->out_bwd;
-		out.outputCostBuffer = g->cost ? g->cost_bwd : NULL;
-		if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (backward)"))
-			goto done;
+		if (g->both) {
+			/* one call, both directions. Consecutive calls now follow the video, so the
+			 * engine may start from the previous pair's motion, unless that pair was a
+			 * repeated frame (no motion: a misleading hint) or there was none. */
+			in.disableTemporalHints = g->hints && g->last_new ? NV_OF_FALSE : NV_OF_TRUE;
+			out.bwdOutputBuffer = g->out_bwd;
+			out.bwdOutputCostBuffer = g->cost ? g->cost_bwd : NULL;
+			if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (both directions)"))
+				goto done;
+		} else {
+			if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (forward)"))
+				goto done;
+			in.inputFrame = g->in[g->cur];
+			in.referenceFrame = g->in[g->ref];
+			out.outputBuffer = g->out_bwd;
+			out.outputCostBuffer = g->cost ? g->cost_bwd : NULL;
+			if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (backward)"))
+				goto done;
+		}
 
 		/* straight into the filter's raw flow textures, staying on the GPU */
 		if (flow_target >= 0 && flow_target < g->n_flow_targets) {
@@ -1040,6 +1076,7 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 
 void sc_gpu_commit(struct sc_gpu *g, bool was_new)
 {
+	g->last_new = was_new && g->sub_flow;
 	if (was_new) {
 		/* the frame just collected becomes the reference; write the other slot next */
 		g->ref = g->sub_cur;
@@ -1052,8 +1089,22 @@ void sc_gpu_commit(struct sc_gpu *g, bool was_new)
 
 void sc_gpu_drop_reference(struct sc_gpu *g)
 {
+	g->last_new = false;
 	g->ref = -1;
 	g->cur = 0;
+}
+
+void sc_gpu_prefer(bool both, bool hints)
+{
+	g_pref_both = both;
+	g_pref_hints = hints;
+}
+
+const char *sc_gpu_flow_mode(const struct sc_gpu *g)
+{
+	if (!g->both)
+		return g->api5 ? "two calls per frame" : "two calls per frame (driver has the older optical flow API)";
+	return g->hints ? "one call for both directions, temporal hints on" : "one call for both directions";
 }
 
 void sc_gpu_set_flush(struct sc_gpu *g, bool on)

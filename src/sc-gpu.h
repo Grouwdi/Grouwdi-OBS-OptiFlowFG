@@ -105,6 +105,12 @@ void sc_gpu_commit(struct sc_gpu *g, bool was_new);
 /* Forget the reference frame (after a reset). */
 void sc_gpu_drop_reference(struct sc_gpu *g);
 
+/* For the next sc_gpu_create: both directions from one call (needs a driver with optical
+ * flow API 5.0; otherwise two calls are used) and temporal hints with it. Default: both on. */
+void sc_gpu_prefer(bool both, bool hints);
+/* How the flow is computed in this session, for the log. */
+const char *sc_gpu_flow_mode(const struct sc_gpu *g);
+
 /* Hand each submit's work to the GPU right away (default on); see sc_gpu_submit. */
 void sc_gpu_set_flush(struct sc_gpu *g, bool on);
 

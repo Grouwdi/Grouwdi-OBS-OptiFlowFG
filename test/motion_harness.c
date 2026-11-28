@@ -715,6 +715,8 @@ void sc_gpu_drop_reference(struct sc_gpu *g)
 	g->cur = 0;
 }
 const char *sc_gpu_error(const struct sc_gpu *g) { (void)g; return "mock"; }
+void sc_gpu_prefer(bool both, bool hints) { (void)both; (void)hints; }
+const char *sc_gpu_flow_mode(const struct sc_gpu *g) { (void)g; return "mock"; }
 static int g_flush_calls;
 void sc_gpu_set_flush(struct sc_gpu *g, bool on) { (void)g; (void)on; g_flush_calls++; }
 

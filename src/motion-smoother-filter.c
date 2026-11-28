@@ -200,6 +200,9 @@ struct msm {
 	double render_sum, render_max; /* the whole filter, per frame */
 	uint32_t n_ready, n_collect;   /* how often the GPU work was already done when asked for */
 	bool flush_on;                 /* dev builds alternate this per log window to compare */
+	double cons_sum;               /* motion agreement of new frames, for the dev timing line */
+	uint32_t cons_n;
+	int ab_window, ab_mode;        /* FG_AB_FLOW: cycles the optical flow call mode to compare */
 #ifdef FG_DEV_TOOLS
 	uint64_t cost_hist[256]; /* NVIDIA matching cost, every 4th vector, per log window */
 	uint8_t *sample_cost;    /* cost map of the staged sample */
@@ -496,6 +499,8 @@ static bool init_gpu(struct msm *s)
 	s->flowcpu_n = 0;
 	s->submit_sum = s->submit_max = s->render_sum = s->render_max = 0;
 	s->n_ready = s->n_collect = 0;
+	s->cons_sum = 0;
+	s->cons_n = 0;
 	s->flush_on = true;
 	memset(s->run_total, 0, sizeof(s->run_total));
 	memset(s->run_filled, 0, sizeof(s->run_filled));
@@ -511,6 +516,7 @@ static bool init_gpu(struct msm *s)
 		s->gpu_direct ? "stays on the GPU" : "CPU copy (GPU sharing unavailable)",
 		s->gpu_checks ? "on the GPU" : "on the CPU", s->clean_on ? "on" : "off",
 		s->fallback_on ? "on" : "off", s->occl_on ? "on" : "off");
+	obs_log(LOG_INFO, "[%s] Optical flow: %s.", obs_source_get_name(s->context), sc_gpu_flow_mode(s->gpu));
 	/* every warning goes to the log; the status line shows the first one */
 	bool warned = false;
 	if (sc_gpu_grid_fallback(s->gpu)) {
@@ -1122,10 +1128,20 @@ static void log_stats(struct msm *s, uint64_t now)
 	 * its work right away (every other window runs without it) */
 	obs_log(LOG_INFO,
 		"[%s] Timing (%s): whole filter avg %.2f ms, max %.2f ms. Queueing GPU work avg %.2f ms, max %.2f ms. "
-		"GPU work already done when needed: %u of %u frames.",
+		"GPU work already done when needed: %u of %u frames. Optical flow: %s. Motion agreement avg %.3f.",
 		obs_source_get_name(s->context), s->flush_on ? "early start on" : "early start off",
 		s->n_ticks ? s->render_sum / (double)s->n_ticks : 0.0, s->render_max,
-		s->n_ticks ? s->submit_sum / (double)s->n_ticks : 0.0, s->submit_max, s->n_ready, s->n_collect);
+		s->n_ticks ? s->submit_sum / (double)s->n_ticks : 0.0, s->submit_max, s->n_ready, s->n_collect,
+		s->gpu ? sc_gpu_flow_mode(s->gpu) : "-", s->cons_n ? s->cons_sum / (double)s->cons_n : 0.0);
+#ifdef FG_AB_FLOW
+	/* comparison build: every 2 windows switch between two calls, one call, one call + hints */
+	if (++s->ab_window % 2 == 0) {
+		static const bool modes[3][2] = {{false, false}, {true, false}, {true, true}};
+		s->ab_mode = (s->ab_mode + 1) % 3;
+		sc_gpu_prefer(modes[s->ab_mode][0], modes[s->ab_mode][1]);
+		s->reinit = true;
+	}
+#endif
 	s->flush_on = !s->flush_on;
 	if (s->gpu)
 		sc_gpu_set_flush(s->gpu, s->flush_on);
@@ -1158,6 +1174,8 @@ static void log_stats(struct msm *s, uint64_t now)
 #endif
 	s->submit_sum = s->submit_max = s->render_sum = s->render_max = 0;
 	s->n_ready = s->n_collect = 0;
+	s->cons_sum = 0;
+	s->cons_n = 0;
 	s->stats_start = now;
 	s->n_ticks = s->n_new = s->n_repeat = s->n_interp = s->n_pass = 0;
 	s->n_pan = s->n_cad = s->n_fill = s->n_cuts = s->n_snapped = 0;
@@ -1275,6 +1293,8 @@ static bool collect_pending(struct msm *s)
 			if (cut)
 				s->n_cuts++;
 			sl->cons = (float)cons;
+			s->cons_sum += cons;
+			s->cons_n++;
 			/* Almost nothing agrees (a scene cut, or motion too chaotic to track): if this
 			 * pair is still filled (Fill only does that), show a plain blend, never frames
 			 * warped along meaningless motion. */
