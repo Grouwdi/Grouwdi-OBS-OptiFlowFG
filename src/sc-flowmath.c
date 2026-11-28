@@ -77,6 +77,17 @@ uint32_t sfm_flow_width(uint32_t asked, uint32_t src_w, uint32_t src_h, uint32_t
 	return w & ~1u;
 }
 
+double sfm_mean_motion(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t oh)
+{
+	double sum = 0.0;
+	for (uint32_t y = 0; y < oh; y++) {
+		const uint8_t *p = raw + (size_t)y * pitch;
+		for (uint32_t x = 0; x < ow; x++, p += 4)
+			sum += hypot((double)rd16(p), (double)rd16(p + 2));
+	}
+	return ow && oh ? sum / ((double)ow * oh) * SFM_S105_SCALE : 0.0;
+}
+
 /* Hoare quickselect: k-th smallest of v[0..n-1] (reorders v). */
 static float select_k(float *v, size_t n, size_t k)
 {

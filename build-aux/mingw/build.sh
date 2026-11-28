@@ -56,7 +56,10 @@ T="$ROOT/third_party"
 CFLAGS=(-O2 -DWIN32 -D_WIN32_WINNT=0x0A00 -include "$HERE/msvc_shim.h"
 	-I"$ROOT/src" -I"$OBS_SRC/libobs" -I"$OBS_SRC/deps/w32-pthreads" -I"$B/gen"
 	-I"$T/cuda-shim" -I"$T/ffnvcodec" -I"$T/nvof"
-	-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers)
+	-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
+	${EXTRA_CFLAGS:-})
+# EXTRA_CFLAGS=-DFG_DEV_TOOLS adds the development tools (Save sample frames); leave it unset
+# for public releases
 for f in plugin-main capture-smoother-filter sc-core sc-timing sc-flowmath sc-png motion-smoother-filter sc-gpu; do
 	$CC "${CFLAGS[@]}" -c "$ROOT/src/$f.c" -o "$B/$f.o"
 done

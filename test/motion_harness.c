@@ -318,7 +318,7 @@ obs_property_t *obs_properties_add_text(obs_properties_t *p, const char *a, cons
 { (void)p; (void)a; (void)b; (void)t; return NULL; }
 void obs_property_text_set_info_word_wrap(obs_property_t *p, bool w) { (void)p; (void)w; }
 static obs_property_clicked_t g_button_cb, g_recalib_cb, g_samples_cb;
-static bool g_set_clean = true, g_set_occl = false;
+static bool g_set_clean = true, g_set_occl = false, g_set_fallback = true;
 bool obs_data_get_bool(obs_data_t *d, const char *n)
 {
 	(void)d;
@@ -326,6 +326,8 @@ bool obs_data_get_bool(obs_data_t *d, const char *n)
 		return g_set_clean;
 	if (!strcmp(n, "occlusion_blend"))
 		return g_set_occl;
+	if (!strcmp(n, "motion_fallback"))
+		return g_set_fallback;
 	return false;
 }
 void obs_data_set_default_bool(obs_data_t *d, const char *n, bool v) { (void)d; (void)n; (void)v; }
@@ -366,7 +368,15 @@ char *obs_module_get_config_path(obs_module_t *m, const char *f)
 	return p;
 }
 void obs_source_update_properties(obs_source_t *s) { (void)s; }
-int os_mkdirs(const char *p) { (void)p; return 0; }
+int os_mkdirs(const char *p)
+{
+	if (p && !strncmp(p, "/tmp/mh_cfg/", 12)) { /* sample folders: real */
+		char cmd[600];
+		snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", p);
+		return system(cmd) == 0 ? 0 : -1;
+	}
+	return 0;
+}
 void os_sleep_ms(uint32_t ms) { (void)ms; }
 static char *g_written;
 static size_t g_written_len;
@@ -604,7 +614,7 @@ const char *sc_gpu_error(const struct sc_gpu *g) { (void)g; return "mock"; }
 extern struct obs_source_info motion_smoother_filter;
 
 /* ================= scenarios ================= */
-static int g_press_samples_at = -1;
+static int g_press_samples_at = -1, g_press_again_at = -1;
 static int fails;
 #define CHECK(c, ...)                                     \
 	do {                                              \
@@ -667,6 +677,8 @@ static void run(const struct scenario *sc, double *in_worst, double *out_worst)
 		g_world_content = content;
 		(void)last_content;
 
+		if (t == g_press_again_at && g_samples_cb)
+			g_samples_cb(NULL, NULL, f);
 		if (t == g_press_samples_at) {
 			obs_properties_t *pp = motion_smoother_filter.get_properties(f); /* registers the buttons */
 			(void)pp;
@@ -814,25 +826,30 @@ int main(void)
 	}
 
 	{
-		/* "Save sample frames": 3 sets of before / generated / after, written as PNGs */
+		/* "Save sample frames" (dev): one press = 10 sets, one per second, in one folder;
+		 * presses during a run are ignored */
 		printf("\n[save sample frames]\n");
 		if (system("rm -rf /tmp/mh_cfg && mkdir -p /tmp/mh_cfg/samples") != 0)
 			printf("  (could not prepare /tmp/mh_cfg)\n");
 		g_cfg_prefix = "/tmp/mh_cfg/";
 		g_all_log[0] = 0;
 		g_stage_maps = 0;
-		struct scenario ss = {"game 43 fps -> 60, samples requested", 43, 60, 8, 1, -1, -1, 600};
+		struct scenario ss = {"game 43 fps -> 60, samples requested", 43, 60, 16, 1, -1, -1, 600};
 		g_press_samples_at = 120;
+		g_press_again_at = 300; /* mid-run: must be ignored */
 		run(&ss, &iw, &ow);
-		g_press_samples_at = -1;
+		g_press_samples_at = g_press_again_at = -1;
 		int sets = 0;
 		for (const char *p = g_all_log; (p = strstr(p, "] sample set ")) != NULL; p++)
 			sets++;
-		CHECK(sets == 3 && g_stage_maps == 9, "3 sample sets saved (%d logged, %d frames read back)", sets,
-		      g_stage_maps);
-		int pngs = system("test $(ls /tmp/mh_cfg/samples/*.png | wc -l) -eq 9 && "
-				  "test $(ls /tmp/mh_cfg/samples/*_info.txt | wc -l) -eq 3");
-		CHECK(pngs == 0, "9 PNG files and 3 info files written");
+		CHECK(sets == 10 && g_stage_maps == 30 && strstr(g_all_log, "done: 10 sets") != NULL,
+		      "one press saves 10 sets (%d logged, %d frames read back), extra press ignored", sets, g_stage_maps);
+		int files = system("test $(ls -d /tmp/mh_cfg/samples/*/ | wc -l) -eq 1 && "
+				   "test $(ls /tmp/mh_cfg/samples/*/set*.png | wc -l) -eq 30 && "
+				   "test $(ls /tmp/mh_cfg/samples/*/set*_info.txt | wc -l) -eq 10 && "
+				   "grep -q 'motion score' /tmp/mh_cfg/samples/*/set01_info.txt && "
+				   "grep -q 'motion fallback: on' /tmp/mh_cfg/samples/*/set01_info.txt");
+		CHECK(files == 0, "one folder with 30 PNGs and 10 info files (settings and motion score included)");
 		g_cfg_prefix = "";
 	}
 
@@ -859,8 +876,8 @@ int main(void)
 		CHECK(g_interp_draws == direct_draws, "both paths produce the same frames (%d / %d generated)",
 		      direct_draws, g_interp_draws);
 		g_mock_direct = true;
-		CHECK(strstr(g_all_log, "Vector cleanup on, occlusion blend off") != NULL,
-		      "defaults: vector cleanup on, occlusion blend off");
+		CHECK(strstr(g_all_log, "Vector cleanup on, motion fallback on, occlusion blend off") != NULL,
+		      "defaults: vector cleanup on, motion fallback on, occlusion blend off");
 	}
 
 	{

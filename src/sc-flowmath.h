@@ -45,6 +45,9 @@ void sfm_downsample_raw(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t 
  */
 uint32_t sfm_flow_width(uint32_t asked, uint32_t src_w, uint32_t src_h, uint32_t grid, uint32_t max_vectors);
 
+/* Mean length of the raw flow vectors, in flow pixels (how much is moving). */
+double sfm_mean_motion(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t oh);
+
 struct sfm_motion {
 	double x, y;       /* median camera motion in flow-resolution pixels */
 	double confidence; /* fraction of vectors that agree with the median */

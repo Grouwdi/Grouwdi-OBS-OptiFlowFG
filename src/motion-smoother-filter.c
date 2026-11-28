@@ -47,13 +47,18 @@
 #define S_FLOW_GRID "flow_detail"
 #define S_CLEAN "flow_cleanup"
 #define S_OCCL "occlusion_blend"
+#define S_FALLBACK "motion_fallback"
 #define S_STATUS "status"
 #define S_GHOST "ghost_vs_smooth"
 #define S_FILL_MAX "fill_max_repeats"
 #define S_TRACE "record_trace"
 #define S_RECALIB "recalibrate"
 #define S_SAMPLES "save_samples"
-#define SAMPLE_SETS 3
+/* Dev tool (builds with FG_DEV_TOOLS only): one press saves SAMPLE_SETS sets, one per
+ * SAMPLE_WINDOW_NS, each the generated frame with the most motion in its window. */
+#define SAMPLE_SETS 10
+#define SAMPLE_WINDOW_NS 1000000000ULL
+#define SAMPLE_MAX_RUN_NS 30000000000ULL
 #define CALIB_FILE "calibration.json"
 #define TRACE_TICKS 3600 /* 60 s at 60 fps */
 /* finer motion detail costs CPU time and upload bandwidth per vector: keep the count at or
@@ -77,6 +82,7 @@ struct slot {
 	bool used;
 	bool has_flow;
 	bool prep_pending; /* raw flow is in r01/r10; prepare it only if a frame is built from it */
+	float motion;      /* mean motion of its flow in flow pixels (only while sampling) */
 };
 
 /* one row of a diagnostic trace: what the engine was given, and what it decided */
@@ -111,6 +117,7 @@ struct msm {
 	int flow_w_setting;
 	bool clean_on; /* 3x3 vector median on the flow */
 	bool occl_on;  /* visibility-weighted blend at occlusions */
+	bool fallback_on; /* cross-fade where the motion fails its round trip */
 	int grid_setting; /* motion detail: pixels per flow vector asked for (4, 2 or 1) */
 
 	/* state (graphics thread) */
@@ -124,7 +131,7 @@ struct msm {
 	struct sc_gpu *gpu;
 	gs_effect_t *effect;
 	struct {
-		gs_eparam_t *alpha, *clean_on, *flow01, *flow10, *flow_px, *flow_scale, *image, *image0, *image1, *occl_on, *raw_texel, *rawflow, *src_texel;
+		gs_eparam_t *alpha, *clean_on, *flow01, *flow10, *flow_px, *flow_scale, *image, *image0, *image1, *occl_on, *raw_texel, *rawflow, *src_texel, *fallback_on, *src_px;
 	} p; /* shader parameters, looked up once */
 	gs_texture_t *gray, *thumb;
 	gs_texrender_t *out;
@@ -156,9 +163,11 @@ struct msm {
 
 	/* "Save sample frames": real before / generated / real after, SAMPLE_SETS times */
 	volatile bool sample_request;
-	int sample_sets_left, sample_set;
-	bool sample_staged;
-	uint64_t sample_last_ns;
+	bool sample_active;       /* a run is in progress (presses are ignored) */
+	int sample_set;           /* sets saved so far in this run */
+	bool sample_staged;       /* the best candidate of this window is copied to stage[] */
+	float sample_best;        /* its motion score */
+	uint64_t sample_window_ns, sample_run_ns;
 	gs_stagesurf_t *stage[3];
 	double sample_alpha;
 	int sample_mode;
@@ -394,10 +403,10 @@ static bool init_gpu(struct msm *s)
 		"to %d repeats",
 		obs_source_get_name(s->context), s->cx, s->cy, fw, fh, s->grid, s->grid, s->delay_frames,
 		s->fill_repeats);
-	obs_log(LOG_INFO, "[%s] Flow path: %s. Vector cleanup %s, occlusion blend %s.",
+	obs_log(LOG_INFO, "[%s] Flow path: %s. Vector cleanup %s, motion fallback %s, occlusion blend %s.",
 		obs_source_get_name(s->context),
 		s->gpu_direct ? "stays on the GPU" : "CPU copy (GPU sharing unavailable)", s->clean_on ? "on" : "off",
-		s->occl_on ? "on" : "off");
+		s->fallback_on ? "on" : "off", s->occl_on ? "on" : "off");
 	/* every warning goes to the log; the status line shows the first one */
 	bool warned = false;
 	if (sc_gpu_grid_fallback(s->gpu)) {
@@ -638,35 +647,38 @@ static void finish_sample(struct msm *s)
 
 	static const char *names[3] = {"1-real-before", "2-generated", "3-real-after"};
 	static const char *modes[] = {"none", "pan", "timing", "fill", "as-is"};
-	char *dir = obs_module_config_path("samples");
+	struct dstr name = {0};
+	dstr_printf(&name, "samples/%s", s->sample_stamp);
+	char *dir = obs_module_config_path(name.array);
 	if (dir)
 		os_mkdirs(dir);
-	struct dstr name = {0};
 	for (int i = 0; i < 3; i++) {
-		dstr_printf(&name, "samples/%s_set%d_%s.png", s->sample_stamp, s->sample_set, names[i]);
+		dstr_printf(&name, "samples/%s/set%02d_%s.png", s->sample_stamp, s->sample_set, names[i]);
 		j->path[i] = obs_module_config_path(name.array);
 	}
-	dstr_printf(&name, "samples/%s_set%d_info.txt", s->sample_stamp, s->sample_set);
+	dstr_printf(&name, "samples/%s/set%02d_info.txt", s->sample_stamp, s->sample_set);
 	j->info_path = obs_module_config_path(name.array);
 	dstr_free(&name);
 	dstr_printf(&j->info,
 		    "Grouwdi-OBS-FrameGen %s sample set %d\n"
-		    "generated frame position between the two real frames: %.3f\n"
+		    "generated frame position between the two real frames: %.3f, motion score %.1f\n"
 		    "rule: %s\n"
 		    "source %ux%u, flow %ux%u, motion detail %ux%u, flow path: %s\n"
-		    "vector cleanup: %s, occlusion blend: %s, optical flow quality: %d (0 fast, 1 medium, 2 slow)\n"
+		    "vector cleanup: %s, motion fallback: %s, occlusion blend: %s, optical flow quality: %d (0 fast, 1 "
+		    "medium, 2 slow)\n"
 		    "delay %d frames, fill up to %d repeats, smoothness setting snap %.2f, fill only: %s\n",
-		    PLUGIN_VERSION, s->sample_set, s->sample_alpha,
+		    PLUGIN_VERSION, s->sample_set, s->sample_alpha, s->sample_best,
 		    s->sample_mode >= 0 && s->sample_mode <= 4 ? modes[s->sample_mode] : "?", s->cx, s->cy, s->fw,
 		    s->fh, s->grid, s->grid, s->gpu_direct ? "GPU" : "CPU copy", s->clean_on ? "on" : "off",
-		    s->occl_on ? "on" : "off", s->quality, s->delay_frames, s->fill_repeats, s->snap,
+		    s->fallback_on ? "on" : "off", s->occl_on ? "on" : "off", s->quality, s->delay_frames, s->fill_repeats, s->snap,
 		    s->fill_only ? "yes" : "no");
 
 	bool all_ok = j->path[0] && j->path[1] && j->path[2] && j->info_path;
 	if (all_ok) {
 		obs_log(LOG_INFO, "[%s] sample set %d of %d: %s", obs_source_get_name(s->context), s->sample_set,
 			SAMPLE_SETS, j->info_path);
-		set_status(s, "Sample set %d of %d saved to %s", s->sample_set, SAMPLE_SETS, dir ? dir : "");
+		set_status(s, "Saving samples: set %d of %d (keep moving in the game)... %s", s->sample_set,
+			   SAMPLE_SETS, dir ? dir : "");
 		sample_jobs_add(1);
 #ifdef _WIN32
 		HANDLE th = CreateThread(NULL, 0, sample_thread, j, 0, NULL);
@@ -689,27 +701,51 @@ static void finish_sample(struct msm *s)
 	bfree(dir);
 }
 
-/* called right after a generated frame is drawn: copy it and its two real frames */
-static void maybe_stage_sample(struct msm *s, gs_texture_t *t0, gs_texture_t *t1, double alpha, int mode)
+/* Per tick, before drawing: start a requested run, and close the current 1-second window
+ * by saving its best candidate (staged at least one tick earlier, so mapping won't stall). */
+static void sample_tick(struct msm *s)
 {
-	if (s->sample_request) {
-		s->sample_request = false;
-		s->sample_sets_left = SAMPLE_SETS;
+	uint64_t now = os_gettime_ns();
+	if (s->sample_request && !s->sample_active) {
+		s->sample_active = true;
 		s->sample_set = 0;
-		s->sample_last_ns = 0;
-		time_t now = time(NULL);
+		s->sample_staged = false;
+		s->sample_best = -1.0f;
+		s->sample_window_ns = now;
+		s->sample_run_ns = now;
+		time_t t = time(NULL);
 		struct tm tmv;
 #ifdef _WIN32
-		localtime_s(&tmv, &now);
+		localtime_s(&tmv, &t);
 #else
-		localtime_r(&now, &tmv);
+		localtime_r(&t, &tmv);
 #endif
 		strftime(s->sample_stamp, sizeof(s->sample_stamp), "%Y-%m-%d_%H-%M-%S", &tmv);
 	}
-	if (s->sample_sets_left <= 0 || s->sample_staged || alpha < 0.3 || alpha > 0.7)
+	s->sample_request = false;
+	if (!s->sample_active)
 		return;
-	uint64_t now_ns = os_gettime_ns();
-	if (s->sample_last_ns && now_ns - s->sample_last_ns < 1000000000ULL) /* spread sets 1 s apart */
+	if (now - s->sample_window_ns >= SAMPLE_WINDOW_NS && s->sample_staged) {
+		s->sample_set++;
+		finish_sample(s);
+		s->sample_best = -1.0f;
+		s->sample_window_ns = now;
+	}
+	if (s->sample_set >= SAMPLE_SETS || now - s->sample_run_ns >= SAMPLE_MAX_RUN_NS) {
+		s->sample_active = false;
+		s->sample_staged = false;
+		set_status(s, "Sample run done: %d sets saved.", s->sample_set);
+		obs_log(LOG_INFO, "[%s] sample run %s done: %d sets", obs_source_get_name(s->context),
+			s->sample_stamp, s->sample_set);
+	}
+}
+
+/* right after a generated frame is drawn: if it has more motion than this window's best so
+ * far, copy it and its two real frames (a GPU copy; nothing is read back yet) */
+static void maybe_stage_sample(struct msm *s, gs_texture_t *t0, gs_texture_t *t1, double alpha, int mode,
+			       float motion)
+{
+	if (!s->sample_active || alpha < 0.25 || alpha > 0.75 || motion <= s->sample_best)
 		return;
 	gs_texture_t *out = gs_texrender_get_texture(s->out);
 	gs_texture_t *src[3] = {t0, out, t1};
@@ -722,11 +758,9 @@ static void maybe_stage_sample(struct msm *s, gs_texture_t *t0, gs_texture_t *t1
 	for (int i = 0; i < 3; i++)
 		gs_stage_texture(s->stage[i], src[i]);
 	s->sample_staged = true;
-	s->sample_last_ns = now_ns;
+	s->sample_best = motion;
 	s->sample_alpha = alpha;
 	s->sample_mode = mode;
-	s->sample_set++;
-	s->sample_sets_left--;
 }
 
 /* raw NVIDIA flow -> UV-unit flow (calibrated sign), with the optional vector median */
@@ -767,8 +801,7 @@ static void prep_flow(struct msm *s, gs_texture_t *raw, gs_texture_t *dst)
 
 static void render_output(struct msm *s, const struct sct_decision *d, gs_texture_t *fallback)
 {
-	if (s->sample_staged)
-		finish_sample(s);
+	sample_tick(s);
 	gs_texture_t *t0 = NULL, *t1 = NULL;
 	struct slot *sb = NULL;
 	bool interp = false;
@@ -825,6 +858,10 @@ static void render_output(struct msm *s, const struct sct_decision *d, gs_textur
 			struct vec2 fpx;
 			vec2_set(&fpx, (float)s->fw, (float)s->fh);
 			gs_effect_set_vec2(s->p.flow_px, &fpx);
+			gs_effect_set_float(s->p.fallback_on, s->fallback_on ? 1.0f : 0.0f);
+			struct vec2 spx;
+			vec2_set(&spx, (float)s->cx, (float)s->cy);
+			gs_effect_set_vec2(s->p.src_px, &spx);
 			while (gs_effect_loop(s->effect, "Interp"))
 				gs_draw_sprite(t0, 0, s->cx, s->cy);
 			s->n_interp++;
@@ -846,7 +883,7 @@ static void render_output(struct msm *s, const struct sct_decision *d, gs_textur
 		gs_texrender_end(s->out);
 		s->have_output = true;
 		if (interp)
-			maybe_stage_sample(s, t0, t1, alpha, (int)d->mode);
+			maybe_stage_sample(s, t0, t1, alpha, (int)d->mode, sb->motion);
 	}
 	gs_blend_state_pop();
 }
@@ -934,6 +971,7 @@ static bool collect_pending(struct msm *s)
 	struct slot *sl = &s->slots[s->pending_slot];
 	sl->has_flow = false;
 	sl->prep_pending = false;
+	sl->motion = 0.0f;
 
 	if (is_new && r.has_flow) {
 		uint64_t flow_t0 = os_gettime_ns();
@@ -951,6 +989,8 @@ static bool collect_pending(struct msm *s)
 			a_ow = s->owa;
 			a_oh = s->oha;
 		}
+		if (s->sample_active) /* how much is moving: picks the most useful sample frames */
+			sl->motion = (float)sfm_mean_motion(a_fwd, a_pitch, a_ow, a_oh);
 		float sign = s->calib.sign ? (float)s->calib.sign : 1.0f;
 		double tol = 1.0 * (double)s->fw / SFM_ENGINE_WIDTH;
 		struct sfm_motion m = sfm_global_motion(a_fwd, a_pitch, a_ow, a_oh, sign, tol, s->scratch);
@@ -1263,6 +1303,7 @@ static void msm_update(void *data, obs_data_t *settings)
 	s->flow_w_setting = (int)obs_data_get_int(settings, S_FLOW_W);
 	s->clean_on = obs_data_get_bool(settings, S_CLEAN);
 	s->occl_on = obs_data_get_bool(settings, S_OCCL);
+	s->fallback_on = obs_data_get_bool(settings, S_FALLBACK);
 	long long gd = obs_data_get_int(settings, S_FLOW_GRID);
 	s->grid_setting = (gd == 1 || gd == 2) ? (int)gd : 4;
 	long long g = obs_data_get_int(settings, S_GHOST);
@@ -1305,6 +1346,8 @@ static void *msm_create(obs_data_t *settings, obs_source_t *context)
 		s->p.raw_texel = gs_effect_get_param_by_name(s->effect, "raw_texel");
 		s->p.rawflow = gs_effect_get_param_by_name(s->effect, "rawflow");
 		s->p.src_texel = gs_effect_get_param_by_name(s->effect, "src_texel");
+		s->p.fallback_on = gs_effect_get_param_by_name(s->effect, "fallback_on");
+		s->p.src_px = gs_effect_get_param_by_name(s->effect, "src_px");
 	}
 	bfree(path);
 
@@ -1336,6 +1379,7 @@ static void msm_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, S_FLOW_GRID, 4);
 	obs_data_set_default_bool(settings, S_CLEAN, true);
 	obs_data_set_default_bool(settings, S_OCCL, false);
+	obs_data_set_default_bool(settings, S_FALLBACK, true);
 	obs_data_set_default_int(settings, S_GHOST, 3);
 	obs_data_set_default_int(settings, S_FILL_MAX, SCT_FILL_REPEATS_DEFAULT);
 }
@@ -1350,17 +1394,19 @@ static bool msm_trace_clicked(obs_properties_t *props, obs_property_t *property,
 	return false;
 }
 
+#ifdef FG_DEV_TOOLS
 static bool msm_samples_clicked(obs_properties_t *props, obs_property_t *property, void *data)
 {
 	UNUSED_PARAMETER(props);
 	UNUSED_PARAMETER(property);
 	struct msm *s = data;
+	if (s->sample_active) /* one run at a time: extra presses are ignored */
+		return false;
 	s->sample_request = true;
-	set_status(s, "Saving %d sample sets over the next few seconds (needs generated frames, so some motion "
-		      "or repeats on screen)...",
-		   SAMPLE_SETS);
+	set_status(s, "Saving %d sample sets, about 1 per second: keep moving in the game...", SAMPLE_SETS);
 	return false;
 }
+#endif
 
 static bool msm_recalib_clicked(obs_properties_t *props, obs_property_t *property, void *data)
 {
@@ -1421,12 +1467,16 @@ static obs_properties_t *msm_properties(void *data)
 
 	p = obs_properties_add_bool(props, S_CLEAN, obs_module_text("MotionSmoother.Clean"));
 	obs_property_set_long_description(p, obs_module_text("MotionSmoother.Clean.Tooltip"));
+	p = obs_properties_add_bool(props, S_FALLBACK, obs_module_text("MotionSmoother.Fallback"));
+	obs_property_set_long_description(p, obs_module_text("MotionSmoother.Fallback.Tooltip"));
 	p = obs_properties_add_bool(props, S_OCCL, obs_module_text("MotionSmoother.Occl"));
 	obs_property_set_long_description(p, obs_module_text("MotionSmoother.Occl.Tooltip"));
 
 	obs_properties_add_button(props, S_TRACE, obs_module_text("MotionSmoother.RecordTrace"), msm_trace_clicked);
+#ifdef FG_DEV_TOOLS
 	p = obs_properties_add_button(props, S_SAMPLES, obs_module_text("MotionSmoother.Samples"), msm_samples_clicked);
 	obs_property_set_long_description(p, obs_module_text("MotionSmoother.Samples.Tooltip"));
+#endif
 	p = obs_properties_add_button(props, S_RECALIB, obs_module_text("MotionSmoother.Recalibrate"),
 				      msm_recalib_clicked);
 	obs_property_set_long_description(p, obs_module_text("MotionSmoother.Recalibrate.Tooltip"));
