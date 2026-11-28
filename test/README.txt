@@ -11,5 +11,7 @@ Motion Smoother filter (mock NVIDIA GPU):
 Retiming engine against reference vectors:
   gcc -O2 -I../src timing_test.c ../src/sc-timing.c -lm -o tt && ./tt vectors/*.csv
   SCT_FILL_ONLY=1 ./tt vectors_fill/*.csv
+Longer fill runs ("Fill up to" setting):
+  gcc -O2 -I../src fill_runs_test.c ../src/sc-timing.c -lm -o frt && ./frt
 Flow math:
   gcc -O2 -I../src flowmath_test.c ../src/sc-flowmath.c -lm -o ft && ./ft

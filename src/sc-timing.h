@@ -7,7 +7,8 @@
  * much, so that motion advances evenly. Three rules, in order:
  *   pan:     uniform camera motion -> even out the motion itself
  *   cadence: frames arrive slower than one per tick -> even out their timing
- *   fill:    a single repeated frame between two new ones -> fill it in
+ *   fill:    a short run of repeated frames between two new ones -> fill it in
+ *            (up to fill_repeats in a row; default 2)
  *
  * Validated against reference/ref_smoother.py (same constants, same decisions).
  *
@@ -35,6 +36,9 @@ extern "C" {
 #define SCT_CAD_MAX_TPF 3.0    /* ...but at least 1 per 3 ticks */
 #define SCT_CAD_MAX_RESID 1.2  /* ticks; tuned on a real trace (bursty frame delivery) */
 
+#define SCT_FILL_REPEATS_DEFAULT 2 /* fill: longest run of repeats replaced (needs delay >= runs + 1) */
+#define SCT_FILL_REPEATS_MAX 4
+
 #define SCT_FRAMES 64 /* ring of distinct frames */
 #define SCT_TICKS 64  /* ring of tick -> visible frame */
 
@@ -47,6 +51,7 @@ struct sct_frame {
 struct sct_engine {
 	int lookahead;
 	bool fill_only; /* only replace repeated frames; never retime real ones */
+	int fill_repeats; /* fill: longest run of repeated frames to replace (set after sct_init) */
 
 	struct sct_frame frames[SCT_FRAMES];
 	int first, count; /* ring: frames[(first + i) % SCT_FRAMES] */

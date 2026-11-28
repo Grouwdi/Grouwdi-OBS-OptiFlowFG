@@ -253,6 +253,7 @@ static long long g_cal_sign, g_cal_pending;
 static int g_cal_saves;
 static long long g_set_delay = 4;
 static long long g_set_ghost = 1;
+static long long g_set_fill = 2;
 long long obs_data_get_int(obs_data_t *d, const char *n)
 {
 	(void)d;
@@ -260,6 +261,8 @@ long long obs_data_get_int(obs_data_t *d, const char *n)
 		return g_set_ghost;
 	if (!strcmp(n, "delay_frames"))
 		return g_set_delay;
+	if (!strcmp(n, "fill_max_repeats"))
+		return g_set_fill;
 	if (!strcmp(n, "flow_width"))
 		return 1280;
 	if (!strcmp(n, "flow_sign"))
@@ -643,6 +646,40 @@ int main(void)
 		CHECK(g_interp_draws >= repeats * 9 / 10, "every repeat is filled (%d generated, %d repeats)",
 		      g_interp_draws, repeats);
 		CHECK(frozen <= 2, "no frozen ticks (%d)", frozen);
+		g_set_ghost = 1;
+		g_set_delay = 4;
+	}
+
+	{
+		/* "Fill up to": 15 fps game on a 60 fps card = runs of 3 repeats */
+		printf("\n[fill up to 3 / 4 repeats]\n");
+		g_set_ghost = 3;
+		struct scenario s15 = {"game 15 fps -> 60 (runs of 3 repeats)", 15, 60, 20, 1, -1, -1, 600};
+		int gen[3];
+		const long long fills[3] = {2, 3, 3}, delays[3] = {3, 4, 3};
+		for (int c = 0; c < 3; c++) {
+			g_set_fill = fills[c];
+			g_set_delay = delays[c];
+			g_all_log[0] = 0;
+			printf("  fill up to %lld, delay %lld:\n", fills[c], delays[c]);
+			run(&s15, &iw, &ow);
+			gen[c] = g_interp_draws;
+			int frozen = 0;
+			for (int i = 30; i < g_nshown; i++) /* after start-up */
+				if (g_shown[i] == g_shown[i - 1])
+					frozen++;
+			if (c == 1)
+				CHECK(frozen == 0, "runs of 3 filled: no frozen ticks after start-up (%d)", frozen);
+			if (c == 2)
+				CHECK(strstr(g_all_log, "only allows 2") != NULL &&
+					      strstr(g_all_log, "fill up to 2 repeats") != NULL,
+				      "delay too low: falls back to 2 repeats and says so in the log");
+		}
+		CHECK(gen[0] == 0, "default (2) leaves runs of 3 alone, as before (%d generated)", gen[0]);
+		CHECK(gen[1] >= 20 * 45 * 9 / 10, "fill up to 3 at delay 4 fills them (%d generated of ~900 repeats)",
+		      gen[1]);
+		CHECK(gen[2] == 0, "fill up to 3 at delay 3 never half-fills a run (%d generated)", gen[2]);
+		g_set_fill = 2;
 		g_set_ghost = 1;
 		g_set_delay = 4;
 	}

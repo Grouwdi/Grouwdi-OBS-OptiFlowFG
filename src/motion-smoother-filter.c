@@ -44,6 +44,7 @@
 #define S_FLOW_W "flow_width"
 #define S_STATUS "status"
 #define S_GHOST "ghost_vs_smooth"
+#define S_FILL_MAX "fill_max_repeats"
 #define S_TRACE "record_trace"
 #define S_RECALIB "recalibrate"
 #define CALIB_FILE "calibration.json"
@@ -91,6 +92,8 @@ struct msm {
 	int delay_frames;
 	int quality;
 	bool fill_only; /* Fill missing frames only */
+	int fill_setting; /* longest run of repeats to fill, as set */
+	int fill_repeats; /* as used: limited by what the delay can see */
 	double snap; /* show a real frame when the in-between point is this close to it */
 	int flow_w_setting;
 
@@ -189,6 +192,7 @@ static void reset_pipeline(struct msm *s)
 	memset(&s->cut, 0, sizeof(s->cut));
 	sct_init(&s->eng, s->delay_frames - 1);
 	s->eng.fill_only = s->fill_only;
+	s->eng.fill_repeats = s->fill_repeats;
 }
 
 /* ---------------- saved calibration ----------------
@@ -315,9 +319,17 @@ static bool init_gpu(struct msm *s)
 	s->n_pan = s->n_cad = s->n_fill = s->n_cuts = s->n_snapped = 0;
 	s->wait_sum = s->wait_max = 0;
 
-	obs_log(LOG_INFO, "[%s] GPU optical flow ready: source %ux%u, flow %ux%u, delay %d frames",
-		obs_source_get_name(s->context), s->cx, s->cy, fw, fh, s->delay_frames);
-	if (s->calib.sign)
+	obs_log(LOG_INFO, "[%s] GPU optical flow ready: source %ux%u, flow %ux%u, delay %d frames, fill up to %d repeats",
+		obs_source_get_name(s->context), s->cx, s->cy, fw, fh, s->delay_frames, s->fill_repeats);
+	if (s->fill_repeats < s->fill_setting) {
+		obs_log(LOG_WARNING,
+			"[%s] 'Fill up to' is set to %d repeats, but delay %d frames only allows %d. Raise the video "
+			"delay to %d to fill %d.",
+			obs_source_get_name(s->context), s->fill_setting, s->delay_frames, s->fill_repeats,
+			s->fill_setting + 1, s->fill_setting);
+		set_status(s, "Running, but the video delay is too low for the 'Fill up to' setting: raise the "
+			      "delay (repeats + 1) or lower the setting. Filling fewer repeats until then.");
+	} else if (s->calib.sign)
 		set_status(s, "Running. Using the saved flow direction calibration.");
 	else
 		set_status(s, "Running. Calibrating flow direction (one time only): pan the camera for a few "
@@ -854,6 +866,13 @@ static void msm_update(void *data, obs_data_t *settings)
 	long long g = obs_data_get_int(settings, S_GHOST);
 	s->snap = g == 0 ? 0.03 : (g == 2 ? 0.20 : 0.10);
 	s->fill_only = g == 3;
+	s->fill_setting = (int)obs_data_get_int(settings, S_FILL_MAX);
+	if (s->fill_setting < SCT_FILL_REPEATS_DEFAULT)
+		s->fill_setting = SCT_FILL_REPEATS_DEFAULT;
+	if (s->fill_setting > SCT_FILL_REPEATS_MAX)
+		s->fill_setting = SCT_FILL_REPEATS_MAX;
+	/* the engine sees delay - 1 ticks ahead, so it can bridge a gap of at most delay ticks */
+	s->fill_repeats = s->fill_setting < s->delay_frames - 1 ? s->fill_setting : s->delay_frames - 1;
 	s->reinit = true;
 }
 
@@ -895,6 +914,7 @@ static void msm_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, S_QUALITY, SC_GPU_MEDIUM);
 	obs_data_set_default_int(settings, S_FLOW_W, 1280);
 	obs_data_set_default_int(settings, S_GHOST, 3);
+	obs_data_set_default_int(settings, S_FILL_MAX, SCT_FILL_REPEATS_DEFAULT);
 }
 
 static bool msm_trace_clicked(obs_properties_t *props, obs_property_t *property, void *data)
@@ -940,6 +960,13 @@ static obs_properties_t *msm_properties(void *data)
 	obs_property_list_add_int(p, obs_module_text("MotionSmoother.Ghost.Sharp"), 2);
 	obs_property_list_add_int(p, obs_module_text("MotionSmoother.Ghost.FillOnly"), 3);
 	obs_property_set_long_description(p, obs_module_text("MotionSmoother.Ghost.Tooltip"));
+
+	p = obs_properties_add_list(props, S_FILL_MAX, obs_module_text("MotionSmoother.FillMax"), OBS_COMBO_TYPE_LIST,
+				    OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(p, obs_module_text("MotionSmoother.FillMax.2"), 2);
+	obs_property_list_add_int(p, obs_module_text("MotionSmoother.FillMax.3"), 3);
+	obs_property_list_add_int(p, obs_module_text("MotionSmoother.FillMax.4"), 4);
+	obs_property_set_long_description(p, obs_module_text("MotionSmoother.FillMax.Tooltip"));
 
 	p = obs_properties_add_list(props, S_FLOW_W, obs_module_text("MotionSmoother.FlowWidth"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_INT);
