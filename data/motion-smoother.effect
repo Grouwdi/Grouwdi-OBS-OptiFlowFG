@@ -12,7 +12,11 @@
 // Motion fallback (fallback_on): where the motion fails a forward/backward round trip
 // by several pixels (glowing motion-blur trails like a lightsaber swing, things with
 // no texture to track), warping tears the image; there it fades to a plain cross-fade
-// of the two real frames instead. Tuned on real sample frames (see reference/).
+// of the two real frames instead; also where the two motion-shifted frames clearly
+// disagree in color, and for the whole frame when the pair's motion is unreliable
+// overall (frame_bad, set by the filter). Edge rule: a sample whose motion points
+// outside the frame has no data there, so only the other frame is used. Tuned on real
+// sample frames (see reference/).
 //
 // FlowPrep: NVIDIA's raw flow (int16 x,y in 1/32 pixel, stored in an RG16 UNORM
 // texture) -> UV-unit flow, with an optional 3x3 vector median that replaces a
@@ -36,6 +40,7 @@ uniform float occl_on;     // 1 = visibility-weighted blend at occlusions
 uniform float2 flow_px;    // flow resolution in pixels, for the occlusion tolerance
 uniform float fallback_on; // 1 = cross-fade where the motion fails its round trip
 uniform float2 src_px;     // source size in pixels
+uniform float frame_bad;   // 0..1: this frame pair's motion is unreliable overall (fast swings)
 
 sampler_state lin_clamp {
 	Filter   = Linear;
@@ -92,6 +97,19 @@ float4 PSInterp(VertInOut vert_in) : TARGET
 	float k0 = 1.0 - a;
 	float k1 = a;
 	float bad = 0.0;
+	// edge rule: content moving in from (or out of) the frame edge exists in one frame only
+	float2 p0 = uv + fa0;
+	float2 p1 = uv + fa1;
+	float out0 = (p0.x < 0.0 || p0.x > 1.0 || p0.y < 0.0 || p0.y > 1.0) ? 1.0 : 0.0;
+	float out1 = (p1.x < 0.0 || p1.x > 1.0 || p1.y < 0.0 || p1.y > 1.0) ? 1.0 : 0.0;
+	float one_side = 0.0;
+	if (out0 > 0.5 && out1 < 0.5) {
+		k0 = 0.0;
+		one_side = 1.0;
+	} else if (out1 > 0.5 && out0 < 0.5) {
+		k1 = 0.0;
+		one_side = 1.0;
+	}
 	if (occl_on > 0.5 || fallback_on > 0.5) {
 		// how well each frame's sample survives a forward/backward round trip
 		float2 q0 = uv + fa0;
@@ -113,10 +131,15 @@ float4 PSInterp(VertInOut vert_in) : TARGET
 			float f0 = length((g01 + r0) * src_px);
 			float f1 = length((g10 + r1) * src_px);
 			bad = smoothstep(3.0 * scale, 10.0 * scale, max(f0, f1));
+			// the two motion-shifted frames clearly disagree: the motion is wrong here
+			bad = max(bad, smoothstep(0.12, 0.30, ew));
+			bad = bad * (1.0 - one_side); // a one-sided edge pixel is expected, not a failure
 		}
 	}
+	if (fallback_on > 0.5)
+		bad = max(bad, frame_bad);
 	float4 still = lerp(z0, z1, a);
-	float4 warped = (k0 * w0 + k1 * w1) / (k0 + k1);
+	float4 warped = (k0 * w0 + k1 * w1) / (k0 + k1 + 0.000001);
 	warped = lerp(warped, still, bad);
 	return lerp(warped, still, ks);
 }

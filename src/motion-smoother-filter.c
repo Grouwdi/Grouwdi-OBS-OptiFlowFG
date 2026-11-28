@@ -25,6 +25,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #ifdef _WIN32
@@ -65,6 +66,12 @@
  * below Finest at 1280x720 (a few ms per frame), so a high width plus a fine grid can't
  * make OBS drop frames */
 #define MAX_FLOW_VECTORS (1280 * 720)
+/* Whole-frame fallback: a pair whose forward/backward agreement drops well below the
+ * recent normal (fast camera swings beyond what the flow engine can track) is shown as a
+ * blend. Relative to recent frames, so it adapts to each game. */
+#define RELIABILITY_HIST 31
+#define RELIABILITY_FULL 0.50 /* at or below 50% of normal: blend the whole frame */
+#define RELIABILITY_NONE 0.80 /* at or above 80% of normal: no change */
 
 #define NSLOTS 16
 /* Repeat detection on the full flow-resolution gray image. A true repeat (card or
@@ -83,6 +90,8 @@ struct slot {
 	bool has_flow;
 	bool prep_pending; /* raw flow is in r01/r10; prepare it only if a frame is built from it */
 	float motion;      /* mean motion of its flow in flow pixels (only while sampling) */
+	float cons;        /* forward/backward agreement of its flow (0..1) */
+	float frame_bad;   /* 0..1: its flow is unreliable overall compared with recent frames */
 };
 
 /* one row of a diagnostic trace: what the engine was given, and what it decided */
@@ -131,7 +140,7 @@ struct msm {
 	struct sc_gpu *gpu;
 	gs_effect_t *effect;
 	struct {
-		gs_eparam_t *alpha, *clean_on, *flow01, *flow10, *flow_px, *flow_scale, *image, *image0, *image1, *occl_on, *raw_texel, *rawflow, *src_texel, *fallback_on, *src_px;
+		gs_eparam_t *alpha, *clean_on, *flow01, *flow10, *flow_px, *flow_scale, *image, *image0, *image1, *occl_on, *raw_texel, *rawflow, *src_texel, *fallback_on, *src_px, *frame_bad;
 	} p; /* shader parameters, looked up once */
 	gs_texture_t *gray, *thumb;
 	gs_texrender_t *out;
@@ -150,12 +159,15 @@ struct msm {
 	struct sct_engine eng;
 	struct sfm_calib calib;
 	struct sfm_cut cut;
+	float rel_hist[RELIABILITY_HIST]; /* recent agreement values, for "normal" in this game */
+	int rel_n, rel_pos;
 	float *scratch;
 
 	/* stats */
 	uint64_t stats_start;
 	uint32_t n_ticks, n_new, n_repeat, n_interp, n_pass;
 	uint32_t n_pan, n_cad, n_fill, n_cuts, n_snapped;
+	uint32_t n_frame_bad; /* generated frames shown as a blend because the motion was unreliable */
 	double wait_sum, wait_max;
 	uint32_t run_total[6], run_filled[6]; /* repeat frames by run length 1..4, 5+ (index 5) */
 	double flowcpu_sum, flowcpu_max; /* ms spent preparing flow for the GPU, per new frame */
@@ -170,6 +182,7 @@ struct msm {
 	uint64_t sample_window_ns, sample_run_ns;
 	gs_stagesurf_t *stage[3];
 	double sample_alpha;
+	float sample_cons, sample_normal, sample_frame_bad;
 	int sample_mode;
 	char sample_stamp[32];
 
@@ -246,6 +259,7 @@ static void reset_pipeline(struct msm *s)
 	s->have_output = false;
 	s->have_pushed = false;
 	memset(&s->cut, 0, sizeof(s->cut));
+	s->rel_n = s->rel_pos = 0;
 	sct_init(&s->eng, s->delay_frames - 1);
 	s->eng.fill_only = s->fill_only;
 	s->eng.fill_repeats = s->fill_repeats;
@@ -313,6 +327,7 @@ static void gpu_fail_status(struct msm *s, enum sc_gpu_fail why, const char *err
 }
 
 static bool create_flow_textures(struct msm *s);
+static int cmp_float(const void *a, const void *b);
 static void prep_flow(struct msm *s, gs_texture_t *raw, gs_texture_t *dst);
 
 static bool init_gpu(struct msm *s)
@@ -392,6 +407,7 @@ static bool init_gpu(struct msm *s)
 	s->stats_start = os_gettime_ns();
 	s->n_ticks = s->n_new = s->n_repeat = s->n_interp = s->n_pass = 0;
 	s->n_pan = s->n_cad = s->n_fill = s->n_cuts = s->n_snapped = 0;
+	s->n_frame_bad = 0;
 	s->wait_sum = s->wait_max = 0;
 	s->flowcpu_sum = s->flowcpu_max = 0;
 	s->flowcpu_n = 0;
@@ -662,12 +678,14 @@ static void finish_sample(struct msm *s)
 	dstr_printf(&j->info,
 		    "Grouwdi-OBS-FrameGen %s sample set %d\n"
 		    "generated frame position between the two real frames: %.3f, motion score %.1f\n"
+		    "motion agreement %.2f (recent normal %.2f), whole-frame blend %.2f\n"
 		    "rule: %s\n"
 		    "source %ux%u, flow %ux%u, motion detail %ux%u, flow path: %s\n"
 		    "vector cleanup: %s, motion fallback: %s, occlusion blend: %s, optical flow quality: %d (0 fast, 1 "
 		    "medium, 2 slow)\n"
 		    "delay %d frames, fill up to %d repeats, smoothness setting snap %.2f, fill only: %s\n",
-		    PLUGIN_VERSION, s->sample_set, s->sample_alpha, s->sample_best,
+		    PLUGIN_VERSION, s->sample_set, s->sample_alpha, s->sample_best, s->sample_cons, s->sample_normal,
+		    s->sample_frame_bad,
 		    s->sample_mode >= 0 && s->sample_mode <= 4 ? modes[s->sample_mode] : "?", s->cx, s->cy, s->fw,
 		    s->fh, s->grid, s->grid, s->gpu_direct ? "GPU" : "CPU copy", s->clean_on ? "on" : "off",
 		    s->fallback_on ? "on" : "off", s->occl_on ? "on" : "off", s->quality, s->delay_frames, s->fill_repeats, s->snap,
@@ -743,7 +761,7 @@ static void sample_tick(struct msm *s)
 /* right after a generated frame is drawn: if it has more motion than this window's best so
  * far, copy it and its two real frames (a GPU copy; nothing is read back yet) */
 static void maybe_stage_sample(struct msm *s, gs_texture_t *t0, gs_texture_t *t1, double alpha, int mode,
-			       float motion)
+			       float motion, float cons, float frame_bad)
 {
 	if (!s->sample_active || alpha < 0.25 || alpha > 0.75 || motion <= s->sample_best)
 		return;
@@ -759,6 +777,15 @@ static void maybe_stage_sample(struct msm *s, gs_texture_t *t0, gs_texture_t *t1
 		gs_stage_texture(s->stage[i], src[i]);
 	s->sample_staged = true;
 	s->sample_best = motion;
+	s->sample_cons = cons;
+	s->sample_frame_bad = frame_bad;
+	s->sample_normal = 0.0f;
+	if (s->rel_n > 0) {
+		float tmp[RELIABILITY_HIST];
+		memcpy(tmp, s->rel_hist, sizeof(float) * (size_t)s->rel_n);
+		qsort(tmp, (size_t)s->rel_n, sizeof(float), cmp_float);
+		s->sample_normal = tmp[s->rel_n / 2];
+	}
 	s->sample_alpha = alpha;
 	s->sample_mode = mode;
 }
@@ -797,6 +824,12 @@ static void prep_flow(struct msm *s, gs_texture_t *raw, gs_texture_t *dst)
 	gs_matrix_pop();
 	gs_projection_pop();
 	gs_viewport_pop();
+}
+
+static int cmp_float(const void *a, const void *b)
+{
+	float x = *(const float *)a, y = *(const float *)b;
+	return (x > y) - (x < y);
 }
 
 static void render_output(struct msm *s, const struct sct_decision *d, gs_texture_t *fallback)
@@ -862,6 +895,9 @@ static void render_output(struct msm *s, const struct sct_decision *d, gs_textur
 			struct vec2 spx;
 			vec2_set(&spx, (float)s->cx, (float)s->cy);
 			gs_effect_set_vec2(s->p.src_px, &spx);
+			gs_effect_set_float(s->p.frame_bad, s->fallback_on ? sb->frame_bad : 0.0f);
+			if (s->fallback_on && sb->frame_bad > 0.5f)
+				s->n_frame_bad++;
 			while (gs_effect_loop(s->effect, "Interp"))
 				gs_draw_sprite(t0, 0, s->cx, s->cy);
 			s->n_interp++;
@@ -883,7 +919,8 @@ static void render_output(struct msm *s, const struct sct_decision *d, gs_textur
 		gs_texrender_end(s->out);
 		s->have_output = true;
 		if (interp)
-			maybe_stage_sample(s, t0, t1, alpha, (int)d->mode, sb->motion);
+			maybe_stage_sample(s, t0, t1, alpha, (int)d->mode, sb->motion, sb->cons,
+					   s->fallback_on ? sb->frame_bad : 0.0f);
 	}
 	gs_blend_state_pop();
 }
@@ -922,11 +959,12 @@ static void log_stats(struct msm *s, uint64_t now)
 	struct dstr msg = {0};
 	dstr_printf(&msg,
 		    "Last %.0f s: %u new frames, %u repeated, %u smoothed (pan %u, timing %u, fill %u), "
-		    "%u shown as-is (%u of them real frames chosen to avoid ghosting), %u scene cuts. "
+		    "%u shown as-is (%u of them real frames chosen to avoid ghosting), %u scene cuts, "
+		    "%u blended because the motion was unreliable. "
 		    "GPU wait avg %.2f ms, max %.2f ms. Flow prep avg %.2f ms, max %.2f ms. "
 		    "Flow direction calibration: %s.",
 		    secs, s->n_new, s->n_repeat, s->n_interp, s->n_pan, s->n_cad, s->n_fill, s->n_pass, s->n_snapped,
-		    s->n_cuts, avg_wait, s->wait_max, avg_flowcpu, s->flowcpu_max, cal);
+		    s->n_cuts, s->n_frame_bad, avg_wait, s->wait_max, avg_flowcpu, s->flowcpu_max, cal);
 	obs_log(LOG_INFO, "[%s] %s", obs_source_get_name(s->context), msg.array);
 	set_status(s, "%s", msg.array);
 	obs_log(LOG_INFO,
@@ -940,6 +978,7 @@ static void log_stats(struct msm *s, uint64_t now)
 	s->stats_start = now;
 	s->n_ticks = s->n_new = s->n_repeat = s->n_interp = s->n_pass = 0;
 	s->n_pan = s->n_cad = s->n_fill = s->n_cuts = s->n_snapped = 0;
+	s->n_frame_bad = 0;
 	s->wait_sum = s->wait_max = 0;
 	s->flowcpu_sum = s->flowcpu_max = 0;
 	s->flowcpu_n = 0;
@@ -972,6 +1011,8 @@ static bool collect_pending(struct msm *s)
 	sl->has_flow = false;
 	sl->prep_pending = false;
 	sl->motion = 0.0f;
+	sl->cons = 1.0f;
+	sl->frame_bad = 0.0f;
 
 	if (is_new && r.has_flow) {
 		uint64_t flow_t0 = os_gettime_ns();
@@ -1022,6 +1063,26 @@ static bool collect_pending(struct msm *s)
 			cut = sfm_cut_check(&s->cut, cons);
 			if (cut)
 				s->n_cuts++;
+			sl->cons = (float)cons;
+			sl->frame_bad = 0.0f;
+			if (!cut) {
+				if (s->rel_n >= 5) { /* compare with the recent normal (median) */
+					float tmp[RELIABILITY_HIST];
+					memcpy(tmp, s->rel_hist, sizeof(float) * (size_t)s->rel_n);
+					qsort(tmp, (size_t)s->rel_n, sizeof(float), cmp_float);
+					float normal = tmp[s->rel_n / 2];
+					if (normal > 0.05f) {
+						double rel = cons / normal;
+						double t = (RELIABILITY_NONE - rel) / (RELIABILITY_NONE - RELIABILITY_FULL);
+						t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+						sl->frame_bad = (float)(t * t * (3.0 - 2.0 * t));
+					}
+				}
+				s->rel_hist[s->rel_pos] = (float)cons;
+				s->rel_pos = (s->rel_pos + 1) % RELIABILITY_HIST;
+				if (s->rel_n < RELIABILITY_HIST)
+					s->rel_n++;
+			}
 			if (!s->gpu_direct) { /* fallback: upload the CPU copy as is (no conversion on the CPU) */
 				gs_texture_set_image(sl->r01, r.fwd, (uint32_t)r.flow_pitch, false);
 				gs_texture_set_image(sl->r10, r.bwd, (uint32_t)r.flow_pitch, false);
@@ -1348,6 +1409,7 @@ static void *msm_create(obs_data_t *settings, obs_source_t *context)
 		s->p.src_texel = gs_effect_get_param_by_name(s->effect, "src_texel");
 		s->p.fallback_on = gs_effect_get_param_by_name(s->effect, "fallback_on");
 		s->p.src_px = gs_effect_get_param_by_name(s->effect, "src_px");
+		s->p.frame_bad = gs_effect_get_param_by_name(s->effect, "frame_bad");
 	}
 	bfree(path);
 
