@@ -1,5 +1,6 @@
 /* Tests for sc-flowmath.c */
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -198,6 +199,22 @@ int main(void)
 		for (int i = 0; i < 10; i++)
 			sfm_cut_check(&low, 0.3);
 		CHECK(!sfm_cut_check(&low, 0.1), "no cut when consistency is always low (hard-to-match content)");
+	}
+
+	{
+		/* flow width cap for finer motion detail (max = Finest at 1280x720) */
+		const uint32_t MV = 1280 * 720;
+		CHECK(sfm_flow_width(1280, 2560, 1440, 4, MV) == 1280, "Standard keeps 1280");
+		CHECK(sfm_flow_width(2560, 2560, 1440, 4, MV) == 2560, "Standard allows full 2560");
+		CHECK(sfm_flow_width(2560, 2560, 1440, 2, MV) == 2560, "Fine allows 2560 (%u)",
+		      sfm_flow_width(2560, 2560, 1440, 2, MV));
+		CHECK(sfm_flow_width(2560, 2560, 1440, 1, MV) == 1280, "Finest lowers 2560 to 1280 (%u)",
+		      sfm_flow_width(2560, 2560, 1440, 1, MV));
+		CHECK(sfm_flow_width(1920, 2560, 1440, 1, MV) == 1280, "Finest lowers 1920 to 1280");
+		CHECK(sfm_flow_width(1280, 1920, 1080, 1, MV) == 1280, "Finest keeps 1280 on a 1080p source");
+		CHECK(sfm_flow_width(2560, 1920, 1080, 4, MV) == 1920, "never wider than the source");
+		uint32_t w = sfm_flow_width(2560, 3440, 1440, 1, MV);
+		CHECK(w % 2 == 0 && (uint64_t)w * (w * 1440 / 3440) <= MV, "ultrawide source stays within the cap (%u)", w);
 	}
 
 	printf("%s (%d failure%s)\n", fails ? "FAILED" : "ALL PASSED", fails, fails == 1 ? "" : "s");

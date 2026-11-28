@@ -38,7 +38,7 @@ struct sc_gpu_result {
 	const uint8_t *fwd;       /* raw flow, input = previous new frame, reference = this frame */
 	const uint8_t *bwd;       /* raw flow, input = this frame, reference = previous new frame */
 	size_t flow_pitch;        /* bytes per row of fwd/bwd */
-	uint32_t ow, oh;          /* flow grid size */
+	uint32_t ow, oh;          /* flow grid size (vectors per row / column) */
 	const uint8_t *gray_cur;  /* this frame's gray image, flow_w x flow_h, pitch flow_w (always) */
 	bool has_gray;            /* gray_prev valid (only when requested in submit) */
 	const uint8_t *gray_prev; /* reference frame's gray image */
@@ -56,12 +56,14 @@ enum sc_gpu_fail {
  * d3d11_device: ID3D11Device* from gs_get_device_obj().
  * gray_tex: ID3D11Texture2D* of a GS_R8 render target, flow_w x flow_h.
  * thumb_tex: ID3D11Texture2D* of a GS_R8 render target, SC_THUMB_W x SC_THUMB_H.
+ * grid: pixels per flow vector, 4 (all GPUs), 2 or 1 (Ampere and newer). If the GPU
+ * can't do the finer grid it uses 4; sc_gpu_grid() says which one is in use.
  * On failure returns NULL, writes a readable reason into err and the kind of
  * failure into *why (may be NULL). For SC_GPU_FAIL_NOT_NVIDIA, err holds the
  * adapter's name.
  */
 struct sc_gpu *sc_gpu_create(void *d3d11_device, void *gray_tex, void *thumb_tex, uint32_t flow_w, uint32_t flow_h,
-			     enum sc_gpu_quality q, char *err, size_t err_len, enum sc_gpu_fail *why);
+			     uint32_t grid, enum sc_gpu_quality q, char *err, size_t err_len, enum sc_gpu_fail *why);
 void sc_gpu_destroy(struct sc_gpu *g);
 
 /* Queue copies of the two render targets and, if a reference exists, both flows. */
@@ -77,6 +79,10 @@ void sc_gpu_commit(struct sc_gpu *g, bool was_new);
 void sc_gpu_drop_reference(struct sc_gpu *g);
 
 const char *sc_gpu_error(const struct sc_gpu *g);
+
+/* Flow vector grid in use (1, 2 or 4 pixels), and whether a finer one was refused. */
+uint32_t sc_gpu_grid(const struct sc_gpu *g);
+bool sc_gpu_grid_fallback(const struct sc_gpu *g);
 
 #ifdef __cplusplus
 }

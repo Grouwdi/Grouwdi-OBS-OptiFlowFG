@@ -99,6 +99,8 @@ struct sc_gpu {
 	NV_OF_CUDA_BUFFER_STRIDE_INFO out_stride;
 
 	uint32_t fw, fh, ow, oh;
+	uint32_t grid;       /* flow vector grid in pixels (1, 2 or 4) as used */
+	bool grid_fallback; /* a finer grid was asked for but this GPU only does 4x4 */
 	int cur; /* input slot written by the next submit */
 	int ref; /* input slot holding the reference frame, -1 if none */
 
@@ -244,6 +246,24 @@ static uint32_t cap_scalar(struct sc_gpu *g, NV_OF_CAPS which)
 	return vals[0];
 }
 
+/* Undo a failed init_flow (session and its buffers), so it can be tried again. */
+static void free_flow(struct sc_gpu *g)
+{
+	if (!g->hof)
+		return;
+	if (g->out_fwd)
+		g->of.nvOFDestroyGPUBufferCuda(g->out_fwd);
+	if (g->out_bwd)
+		g->of.nvOFDestroyGPUBufferCuda(g->out_bwd);
+	for (int i = 0; i < 2; i++)
+		if (g->in[i])
+			g->of.nvOFDestroyGPUBufferCuda(g->in[i]);
+	g->of.nvOFDestroy(g->hof);
+	g->hof = NULL;
+	g->out_fwd = g->out_bwd = NULL;
+	g->in[0] = g->in[1] = NULL;
+}
+
 static bool init_flow(struct sc_gpu *g, enum sc_gpu_quality q)
 {
 	if (!of_ok(g, g->of.nvCreateOpticalFlowCuda(g->ctx, &g->hof), "session create"))
@@ -251,18 +271,26 @@ static bool init_flow(struct sc_gpu *g, enum sc_gpu_quality q)
 	if (!of_ok(g, g->of.nvOFSetIOCudaStreams(g->hof, g->stream, g->stream), "set streams"))
 		return false;
 
-	/* capabilities: grid size 4 and our resolution */
+	/* capabilities: grid sizes and our resolution. 4x4 works on every optical flow GPU;
+	 * 2x2 and 1x1 need Ampere or newer. If the list can't be read, use 4x4. */
 	uint32_t caps[8] = {0}, size = 0;
+	bool has[5] = {false, false, false, false, false};
 	if (g->of.nvOFGetCaps(g->hof, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, NULL, &size) == NV_OF_SUCCESS &&
 	    size > 0 && size <= 8 &&
 	    g->of.nvOFGetCaps(g->hof, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, caps, &size) == NV_OF_SUCCESS) {
-		bool has4 = false;
 		for (uint32_t i = 0; i < size; i++)
-			has4 |= caps[i] == NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
-		if (!has4) {
+			if (caps[i] == 1 || caps[i] == 2 || caps[i] == 4)
+				has[caps[i]] = true;
+		if (!has[4]) {
 			set_err(g, "this GPU's optical flow engine does not support 4x4 output");
 			return false;
 		}
+	} else {
+		has[4] = true;
+	}
+	if (g->grid != 4 && !has[g->grid]) {
+		g->grid = 4;
+		g->grid_fallback = true;
 	}
 	uint32_t wmin = cap_scalar(g, NV_OF_CAPS_WIDTH_MIN), hmin = cap_scalar(g, NV_OF_CAPS_HEIGHT_MIN);
 	uint32_t wmax = cap_scalar(g, NV_OF_CAPS_WIDTH_MAX), hmax = cap_scalar(g, NV_OF_CAPS_HEIGHT_MAX);
@@ -275,7 +303,8 @@ static bool init_flow(struct sc_gpu *g, enum sc_gpu_quality q)
 	memset(&ip, 0, sizeof(ip));
 	ip.width = g->fw;
 	ip.height = g->fh;
-	ip.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
+	ip.outGridSize = g->grid == 1 ? NV_OF_OUTPUT_VECTOR_GRID_SIZE_1
+				      : (g->grid == 2 ? NV_OF_OUTPUT_VECTOR_GRID_SIZE_2 : NV_OF_OUTPUT_VECTOR_GRID_SIZE_4);
 	ip.hintGridSize = NV_OF_HINT_VECTOR_GRID_SIZE_UNDEFINED;
 	ip.mode = NV_OF_MODE_OPTICALFLOW;
 	ip.perfLevel = q == SC_GPU_FAST ? NV_OF_PERF_LEVEL_FAST
@@ -299,8 +328,8 @@ static bool init_flow(struct sc_gpu *g, enum sc_gpu_quality q)
 			   "input buffer"))
 			return false;
 
-	g->ow = (g->fw + 3) / 4;
-	g->oh = (g->fh + 3) / 4;
+	g->ow = (g->fw + g->grid - 1) / g->grid;
+	g->oh = (g->fh + g->grid - 1) / g->grid;
 	d.width = g->ow;
 	d.height = g->oh;
 	d.bufferUsage = NV_OF_BUFFER_USAGE_OUTPUT;
@@ -341,7 +370,7 @@ static bool alloc_host(struct sc_gpu *g)
 }
 
 struct sc_gpu *sc_gpu_create(void *d3d11_device, void *gray_tex, void *thumb_tex, uint32_t flow_w, uint32_t flow_h,
-			     enum sc_gpu_quality q, char *err, size_t err_len, enum sc_gpu_fail *why)
+			     uint32_t grid, enum sc_gpu_quality q, char *err, size_t err_len, enum sc_gpu_fail *why)
 {
 	enum sc_gpu_fail fail = SC_GPU_FAIL_OTHER;
 	if (why)
@@ -364,6 +393,7 @@ struct sc_gpu *sc_gpu_create(void *d3d11_device, void *gray_tex, void *thumb_tex
 	}
 	g->fw = flow_w;
 	g->fh = flow_h;
+	g->grid = (grid == 1 || grid == 2) ? grid : 4;
 	g->ref = -1;
 
 	if (!load_libs(g)) {
@@ -383,7 +413,16 @@ struct sc_gpu *sc_gpu_create(void *d3d11_device, void *gray_tex, void *thumb_tex
 	    !cu_ok(g, g->cu.cuGraphicsD3D11RegisterResource(&g->res[1], thumb_tex, CU_GRAPHICS_REGISTER_FLAGS_NONE),
 		   "register thumbnail texture"))
 		goto done;
-	if (!init_flow(g, q)) {
+	bool flow_ok = init_flow(g, q);
+	if (!flow_ok && g->grid != 4) {
+		/* the driver listed the finer grid but refused it: fall back to 4x4 */
+		free_flow(g);
+		g->err[0] = 0;
+		g->grid = 4;
+		g->grid_fallback = true;
+		flow_ok = init_flow(g, q);
+	}
+	if (!flow_ok) {
 		/* the optical flow session itself could not be set up: no OF engine (pre-Turing) or old driver */
 		fail = SC_GPU_FAIL_NO_OF;
 		goto done;
@@ -624,6 +663,16 @@ void sc_gpu_drop_reference(struct sc_gpu *g)
 const char *sc_gpu_error(const struct sc_gpu *g)
 {
 	return g->err;
+}
+
+uint32_t sc_gpu_grid(const struct sc_gpu *g)
+{
+	return g->grid;
+}
+
+bool sc_gpu_grid_fallback(const struct sc_gpu *g)
+{
+	return g->grid_fallback;
 }
 
 #endif /* _WIN32 */

@@ -34,6 +34,52 @@ void sfm_to_uv(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t oh, float
 	}
 }
 
+void sfm_downsample_raw(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t oh, uint32_t step, uint8_t *out,
+			uint32_t ow4, uint32_t oh4)
+{
+	const uint32_t k = 4 / step; /* fine vectors per 4x4 cell, per axis */
+	for (uint32_t y4 = 0; y4 < oh4; y4++) {
+		for (uint32_t x4 = 0; x4 < ow4; x4++) {
+			long sx = 0, sy = 0, n = 0;
+			for (uint32_t dy = 0; dy < k; dy++) {
+				uint32_t y = y4 * k + dy;
+				if (y >= oh)
+					break;
+				const uint8_t *row = raw + (size_t)y * pitch;
+				for (uint32_t dx = 0; dx < k; dx++) {
+					uint32_t x = x4 * k + dx;
+					if (x >= ow)
+						break;
+					sx += rd16(row + (size_t)x * 4);
+					sy += rd16(row + (size_t)x * 4 + 2);
+					n++;
+				}
+			}
+			int16_t vx = 0, vy = 0;
+			if (n) {
+				vx = (int16_t)lround((double)sx / (double)n);
+				vy = (int16_t)lround((double)sy / (double)n);
+			}
+			uint8_t *o = out + ((size_t)y4 * ow4 + x4) * 4;
+			memcpy(o, &vx, 2);
+			memcpy(o + 2, &vy, 2);
+		}
+	}
+}
+
+uint32_t sfm_flow_width(uint32_t asked, uint32_t src_w, uint32_t src_h, uint32_t grid, uint32_t max_vectors)
+{
+	uint32_t w = asked < src_w ? asked : src_w;
+	if (grid < 1)
+		grid = 1;
+	if (src_h > 0) {
+		double max_w = grid * sqrt((double)max_vectors * src_w / src_h);
+		if (w > (uint32_t)max_w)
+			w = (uint32_t)max_w;
+	}
+	return w & ~1u;
+}
+
 /* Hoare quickselect: k-th smallest of v[0..n-1] (reorders v). */
 static float select_k(float *v, size_t n, size_t k)
 {

@@ -22,6 +22,7 @@
 #if defined(_WIN32) || defined(SC_TEST_HARNESS)
 
 #include <obs-module.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -42,6 +43,7 @@
 #define S_DELAY "delay_frames"
 #define S_QUALITY "flow_quality"
 #define S_FLOW_W "flow_width"
+#define S_FLOW_GRID "flow_detail"
 #define S_STATUS "status"
 #define S_GHOST "ghost_vs_smooth"
 #define S_FILL_MAX "fill_max_repeats"
@@ -49,6 +51,10 @@
 #define S_RECALIB "recalibrate"
 #define CALIB_FILE "calibration.json"
 #define TRACE_TICKS 3600 /* 60 s at 60 fps */
+/* finer motion detail costs CPU time and upload bandwidth per vector: keep the count at or
+ * below Finest at 1280x720 (a few ms per frame), so a high width plus a fine grid can't
+ * make OBS drop frames */
+#define MAX_FLOW_VECTORS (1280 * 720)
 
 #define NSLOTS 16
 /* Repeat detection on the full flow-resolution gray image. A true repeat (card or
@@ -96,10 +102,14 @@ struct msm {
 	int fill_repeats; /* as used: limited by what the delay can see */
 	double snap; /* show a real frame when the in-between point is this close to it */
 	int flow_w_setting;
+	int grid_setting; /* motion detail: pixels per flow vector asked for (4, 2 or 1) */
 
 	/* state (graphics thread) */
 	bool ready, failed, active, processed;
 	uint32_t cx, cy, fw, fh, ow, oh;
+	uint32_t grid;     /* pixels per flow vector in use */
+	uint32_t ow4, oh4; /* the same flow as a 4x4-pixel grid, for motion analysis */
+	uint8_t *raw4_fwd, *raw4_bwd; /* finer grids averaged to 4x4 (only when grid < 4) */
 	struct sc_gpu *gpu;
 	gs_effect_t *effect;
 	gs_texture_t *gray, *thumb;
@@ -126,6 +136,8 @@ struct msm {
 	uint32_t n_ticks, n_new, n_repeat, n_interp, n_pass;
 	uint32_t n_pan, n_cad, n_fill, n_cuts, n_snapped;
 	double wait_sum, wait_max;
+	double flowcpu_sum, flowcpu_max; /* ms spent preparing flow for the GPU, per new frame */
+	uint32_t flowcpu_n;
 
 	pthread_mutex_t status_mutex;
 	struct dstr status;
@@ -168,6 +180,9 @@ static void free_gpu(struct msm *s)
 	bfree(s->uv);
 	bfree(s->scratch);
 	bfree(s->prev_gray);
+	bfree(s->raw4_fwd);
+	bfree(s->raw4_bwd);
+	s->raw4_fwd = s->raw4_bwd = NULL;
 	s->uv = s->scratch = NULL;
 	s->prev_gray = NULL;
 	s->ready = false;
@@ -269,10 +284,11 @@ static bool init_gpu(struct msm *s)
 		return false;
 	}
 
-	uint32_t fw = (uint32_t)s->flow_w_setting;
-	if (fw > s->cx)
-		fw = s->cx;
-	fw &= ~1u;
+	uint32_t asked_w = (uint32_t)s->flow_w_setting;
+	if (asked_w > s->cx)
+		asked_w = s->cx;
+	uint32_t fw = sfm_flow_width((uint32_t)s->flow_w_setting, s->cx, s->cy, (uint32_t)s->grid_setting,
+				     MAX_FLOW_VECTORS);
 	uint32_t fh = (uint32_t)((double)s->cy * fw / s->cx + 0.5) & ~1u;
 	if (fw < 64 || fh < 64) {
 		set_status(s, "Source is too small (%ux%u).", s->cx, s->cy);
@@ -280,8 +296,6 @@ static bool init_gpu(struct msm *s)
 	}
 	s->fw = fw;
 	s->fh = fh;
-	s->ow = (fw + 3) / 4;
-	s->oh = (fh + 3) / 4;
 
 	s->gray = gs_texture_create(fw, fh, GS_R8, 1, NULL, GS_RENDER_TARGET);
 	s->thumb = gs_texture_create(SC_THUMB_W, SC_THUMB_H, GS_R8, 1, NULL, GS_RENDER_TARGET);
@@ -292,23 +306,40 @@ static bool init_gpu(struct msm *s)
 	}
 	for (int i = 0; i < NSLOTS; i++) {
 		s->slots[i].tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		if (!s->slots[i].tr) {
+			set_status(s, "Could not create GPU textures.");
+			return false;
+		}
+	}
+	s->prev_gray = bmalloc((size_t)fw * fh);
+
+	enum sc_gpu_fail why = SC_GPU_FAIL_OTHER;
+	s->gpu = sc_gpu_create(gs_get_device_obj(), gs_texture_get_obj(s->gray), gs_texture_get_obj(s->thumb), fw, fh,
+			       (uint32_t)s->grid_setting, (enum sc_gpu_quality)s->quality, err, sizeof(err), &why);
+	if (!s->gpu) {
+		gpu_fail_status(s, why, err);
+		return false;
+	}
+
+	/* flow textures: one texel per flow vector, at the grid the GPU actually uses */
+	s->grid = sc_gpu_grid(s->gpu);
+	s->ow = (fw + s->grid - 1) / s->grid;
+	s->oh = (fh + s->grid - 1) / s->grid;
+	s->ow4 = (fw + 3) / 4;
+	s->oh4 = (fh + 3) / 4;
+	for (int i = 0; i < NSLOTS; i++) {
 		s->slots[i].f01 = gs_texture_create(s->ow, s->oh, GS_RG32F, 1, NULL, GS_DYNAMIC);
 		s->slots[i].f10 = gs_texture_create(s->ow, s->oh, GS_RG32F, 1, NULL, GS_DYNAMIC);
-		if (!s->slots[i].tr || !s->slots[i].f01 || !s->slots[i].f10) {
+		if (!s->slots[i].f01 || !s->slots[i].f10) {
 			set_status(s, "Could not create GPU textures.");
 			return false;
 		}
 	}
 	s->uv = bmalloc(sizeof(float) * s->ow * s->oh * 2);
-	s->scratch = bmalloc(sizeof(float) * s->ow * s->oh);
-	s->prev_gray = bmalloc((size_t)fw * fh);
-
-	enum sc_gpu_fail why = SC_GPU_FAIL_OTHER;
-	s->gpu = sc_gpu_create(gs_get_device_obj(), gs_texture_get_obj(s->gray), gs_texture_get_obj(s->thumb), fw, fh,
-			       (enum sc_gpu_quality)s->quality, err, sizeof(err), &why);
-	if (!s->gpu) {
-		gpu_fail_status(s, why, err);
-		return false;
+	s->scratch = bmalloc(sizeof(float) * s->ow4 * s->oh4);
+	if (s->grid < 4) {
+		s->raw4_fwd = bmalloc((size_t)s->ow4 * 4 * s->oh4);
+		s->raw4_bwd = bmalloc((size_t)s->ow4 * 4 * s->oh4);
 	}
 
 	memset(&s->calib, 0, sizeof(s->calib));
@@ -318,10 +349,29 @@ static bool init_gpu(struct msm *s)
 	s->n_ticks = s->n_new = s->n_repeat = s->n_interp = s->n_pass = 0;
 	s->n_pan = s->n_cad = s->n_fill = s->n_cuts = s->n_snapped = 0;
 	s->wait_sum = s->wait_max = 0;
+	s->flowcpu_sum = s->flowcpu_max = 0;
+	s->flowcpu_n = 0;
 
-	obs_log(LOG_INFO, "[%s] GPU optical flow ready: source %ux%u, flow %ux%u, delay %d frames, fill up to %d repeats",
-		obs_source_get_name(s->context), s->cx, s->cy, fw, fh, s->delay_frames, s->fill_repeats);
-	if (s->fill_repeats < s->fill_setting) {
+	obs_log(LOG_INFO,
+		"[%s] GPU optical flow ready: source %ux%u, flow %ux%u, motion detail %ux%u, delay %d frames, fill up "
+		"to %d repeats",
+		obs_source_get_name(s->context), s->cx, s->cy, fw, fh, s->grid, s->grid, s->delay_frames,
+		s->fill_repeats);
+	if (sc_gpu_grid_fallback(s->gpu)) {
+		obs_log(LOG_WARNING,
+			"[%s] Motion detail %dx%d is not available on this GPU or driver (needs RTX 30 series or newer); "
+			"using 4x4.",
+			obs_source_get_name(s->context), s->grid_setting, s->grid_setting);
+		set_status(s, "Running. The selected motion detail needs an RTX 30 series or newer GPU, so 4x4 "
+			      "(Standard) is used.");
+	} else if (fw < (asked_w & ~1u)) {
+		obs_log(LOG_INFO,
+			"[%s] Flow width lowered from %u to %u for motion detail %ux%u, to keep the work per "
+			"frame safe for OBS.",
+			obs_source_get_name(s->context), asked_w, fw, s->grid, s->grid);
+		set_status(s, "Running. Flow width was lowered to %u for this motion detail (keeps OBS from dropping "
+			      "frames).", fw);
+	} else if (s->fill_repeats < s->fill_setting) {
 		obs_log(LOG_WARNING,
 			"[%s] 'Fill up to' is set to %d repeats, but delay %d frames only allows %d. Raise the video "
 			"delay to %d to fill %d.",
@@ -526,14 +576,16 @@ static void log_stats(struct msm *s, uint64_t now)
 {
 	double secs = (double)(now - s->stats_start) / 1e9;
 	double avg_wait = s->n_new + s->n_repeat ? s->wait_sum / (double)(s->n_new + s->n_repeat) : 0.0;
+	double avg_flowcpu = s->flowcpu_n ? s->flowcpu_sum / (double)s->flowcpu_n : 0.0;
 	const char *cal = s->calib.sign ? "done" : "waiting for camera motion";
 	struct dstr msg = {0};
 	dstr_printf(&msg,
 		    "Last %.0f s: %u new frames, %u repeated, %u smoothed (pan %u, timing %u, fill %u), "
 		    "%u shown as-is (%u of them real frames chosen to avoid ghosting), %u scene cuts. "
-		    "GPU wait avg %.2f ms, max %.2f ms. Flow direction calibration: %s.",
+		    "GPU wait avg %.2f ms, max %.2f ms. Flow prep avg %.2f ms, max %.2f ms. "
+		    "Flow direction calibration: %s.",
 		    secs, s->n_new, s->n_repeat, s->n_interp, s->n_pan, s->n_cad, s->n_fill, s->n_pass, s->n_snapped,
-		    s->n_cuts, avg_wait, s->wait_max, cal);
+		    s->n_cuts, avg_wait, s->wait_max, avg_flowcpu, s->flowcpu_max, cal);
 	obs_log(LOG_INFO, "[%s] %s", obs_source_get_name(s->context), msg.array);
 	set_status(s, "%s", msg.array);
 	dstr_free(&msg);
@@ -541,6 +593,8 @@ static void log_stats(struct msm *s, uint64_t now)
 	s->n_ticks = s->n_new = s->n_repeat = s->n_interp = s->n_pass = 0;
 	s->n_pan = s->n_cad = s->n_fill = s->n_cuts = s->n_snapped = 0;
 	s->wait_sum = s->wait_max = 0;
+	s->flowcpu_sum = s->flowcpu_max = 0;
+	s->flowcpu_n = 0;
 }
 
 static bool collect_pending(struct msm *s)
@@ -570,9 +624,24 @@ static bool collect_pending(struct msm *s)
 	sl->has_flow = false;
 
 	if (is_new && r.has_flow) {
+		uint64_t flow_t0 = os_gettime_ns();
+		/* motion analysis always works on a 4x4-pixel grid (its thresholds are tuned for it);
+		 * a finer grid is averaged down for it and used at full detail only for the frames */
+		const uint8_t *a_fwd = r.fwd, *a_bwd = r.bwd;
+		size_t a_pitch = r.flow_pitch;
+		uint32_t a_ow = r.ow, a_oh = r.oh;
+		if (s->grid < 4) {
+			sfm_downsample_raw(r.fwd, r.flow_pitch, r.ow, r.oh, s->grid, s->raw4_fwd, s->ow4, s->oh4);
+			sfm_downsample_raw(r.bwd, r.flow_pitch, r.ow, r.oh, s->grid, s->raw4_bwd, s->ow4, s->oh4);
+			a_fwd = s->raw4_fwd;
+			a_bwd = s->raw4_bwd;
+			a_pitch = (size_t)s->ow4 * 4;
+			a_ow = s->ow4;
+			a_oh = s->oh4;
+		}
 		float sign = s->calib.sign ? (float)s->calib.sign : 1.0f;
 		double tol = 1.0 * (double)s->fw / SFM_ENGINE_WIDTH;
-		struct sfm_motion m = sfm_global_motion(r.fwd, r.flow_pitch, r.ow, r.oh, sign, tol, s->scratch);
+		struct sfm_motion m = sfm_global_motion(a_fwd, a_pitch, a_ow, a_oh, sign, tol, s->scratch);
 		double scale = SFM_ENGINE_WIDTH / (double)s->fw;
 		gx = m.x * scale;
 		gy = m.y * scale;
@@ -580,7 +649,7 @@ static bool collect_pending(struct msm *s)
 
 		if (!s->calib.sign && r.has_gray) {
 			struct sfm_motion mb =
-				sfm_global_motion(r.bwd, r.flow_pitch, r.ow, r.oh, 1.0f, tol, s->scratch);
+				sfm_global_motion(a_bwd, a_pitch, a_ow, a_oh, 1.0f, tol, s->scratch);
 			/* the vote itself requires one direction to match clearly better, so
 			 * mostly-uniform motion is enough (depth-heavy games rarely reach 50%) */
 			if (mb.confidence > 0.3) {
@@ -596,7 +665,7 @@ static bool collect_pending(struct msm *s)
 		}
 		if (s->calib.sign) {
 			double cons =
-				sfm_fb_consistency(r.fwd, r.bwd, r.flow_pitch, r.ow, r.oh, (float)s->calib.sign, tol);
+				sfm_fb_consistency(a_fwd, a_bwd, a_pitch, a_ow, a_oh, (float)s->calib.sign, tol);
 			cut = sfm_cut_check(&s->cut, cons);
 			if (cut)
 				s->n_cuts++;
@@ -606,6 +675,11 @@ static bool collect_pending(struct msm *s)
 			gs_texture_set_image(sl->f10, (const uint8_t *)s->uv, s->ow * 2 * sizeof(float), false);
 			sl->has_flow = true;
 		}
+		double flow_ms = (double)(os_gettime_ns() - flow_t0) / 1e6;
+		s->flowcpu_sum += flow_ms;
+		s->flowcpu_n++;
+		if (flow_ms > s->flowcpu_max)
+			s->flowcpu_max = flow_ms;
 	}
 
 	if (is_new) {
@@ -863,6 +937,8 @@ static void msm_update(void *data, obs_data_t *settings)
 		s->delay_frames = SCT_MAX_LOOKAHEAD + 1;
 	s->quality = (int)obs_data_get_int(settings, S_QUALITY);
 	s->flow_w_setting = (int)obs_data_get_int(settings, S_FLOW_W);
+	long long gd = obs_data_get_int(settings, S_FLOW_GRID);
+	s->grid_setting = (gd == 1 || gd == 2) ? (int)gd : 4;
 	long long g = obs_data_get_int(settings, S_GHOST);
 	s->snap = g == 0 ? 0.03 : (g == 2 ? 0.20 : 0.10);
 	s->fill_only = g == 3;
@@ -913,6 +989,7 @@ static void msm_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, S_DELAY, 3);
 	obs_data_set_default_int(settings, S_QUALITY, SC_GPU_MEDIUM);
 	obs_data_set_default_int(settings, S_FLOW_W, 1280);
+	obs_data_set_default_int(settings, S_FLOW_GRID, 4);
 	obs_data_set_default_int(settings, S_GHOST, 3);
 	obs_data_set_default_int(settings, S_FILL_MAX, SCT_FILL_REPEATS_DEFAULT);
 }
@@ -973,6 +1050,16 @@ static obs_properties_t *msm_properties(void *data)
 	obs_property_list_add_int(p, "640", 640);
 	obs_property_list_add_int(p, "960", 960);
 	obs_property_list_add_int(p, "1280", 1280);
+	obs_property_list_add_int(p, "1920", 1920);
+	obs_property_list_add_int(p, obs_module_text("MotionSmoother.FlowWidth.Full"), 2560);
+	obs_property_set_long_description(p, obs_module_text("MotionSmoother.FlowWidth.Tooltip"));
+
+	p = obs_properties_add_list(props, S_FLOW_GRID, obs_module_text("MotionSmoother.Detail"), OBS_COMBO_TYPE_LIST,
+				    OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(p, obs_module_text("MotionSmoother.Detail.4"), 4);
+	obs_property_list_add_int(p, obs_module_text("MotionSmoother.Detail.2"), 2);
+	obs_property_list_add_int(p, obs_module_text("MotionSmoother.Detail.1"), 1);
+	obs_property_set_long_description(p, obs_module_text("MotionSmoother.Detail.Tooltip"));
 
 	obs_properties_add_button(props, S_TRACE, obs_module_text("MotionSmoother.RecordTrace"), msm_trace_clicked);
 	p = obs_properties_add_button(props, S_RECALIB, obs_module_text("MotionSmoother.Recalibrate"),

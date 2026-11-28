@@ -254,6 +254,7 @@ static int g_cal_saves;
 static long long g_set_delay = 4;
 static long long g_set_ghost = 1;
 static long long g_set_fill = 2;
+static long long g_set_grid = 4;
 long long obs_data_get_int(obs_data_t *d, const char *n)
 {
 	(void)d;
@@ -263,6 +264,8 @@ long long obs_data_get_int(obs_data_t *d, const char *n)
 		return g_set_delay;
 	if (!strcmp(n, "fill_max_repeats"))
 		return g_set_fill;
+	if (!strcmp(n, "flow_detail"))
+		return g_set_grid;
 	if (!strcmp(n, "flow_width"))
 		return 1280;
 	if (!strcmp(n, "flow_sign"))
@@ -332,15 +335,17 @@ struct sc_gpu {
 	bool sub_flow, sub_gray, submitted;
 	int sub_cur, sub_ref;
 	uint8_t thumb[SC_THUMB_W * SC_THUMB_H];
-	uint8_t fwd[OW * 4 * OH], bwd[OW * 4 * OH];
+	uint8_t fwd[FW * 4 * FH], bwd[FW * 4 * FH]; /* big enough for a 1x1 grid */
+	uint32_t grid;
+	bool fallback;
 	uint8_t gray[2][FW * FH];
 };
 static uint8_t g_tex_row[8192 * 2];
 static void fill_raw(uint8_t *raw, double px)
 {
-	for (int i = 0; i < OW * OH; i++) {
-		int row = i / OW;
-		double v = (g_parallax && row < OH / 2) ? px * 3.0 : px;
+	for (int i = 0; i < (int)(g_ow * g_oh); i++) {
+		int row = i / (int)g_ow;
+		double v = (g_parallax && row < (int)g_oh / 2) ? px * 3.0 : px;
 		int16_t vx = (int16_t)lround(v * 32.0), vy = 0;
 		memcpy(raw + i * 4, &vx, 2);
 		memcpy(raw + i * 4 + 2, &vy, 2);
@@ -348,7 +353,7 @@ static void fill_raw(uint8_t *raw, double px)
 }
 static void fill_noise(uint8_t *raw)
 {
-	for (int i = 0; i < OW * OH; i++) {
+	for (int i = 0; i < (int)(g_ow * g_oh); i++) {
 		int16_t vx = (int16_t)((rand() % 200 - 100) * 32), vy = (int16_t)((rand() % 100 - 50) * 32);
 		memcpy(raw + i * 4, &vx, 2);
 		memcpy(raw + i * 4 + 2, &vy, 2);
@@ -370,8 +375,10 @@ static void fill_gray(uint8_t *g, double pos, int content)
 	}
 }
 static int g_gpu_fail; /* 0 ok, else the enum sc_gpu_fail value to simulate */
-struct sc_gpu *sc_gpu_create(void *d, void *gt, void *tt, uint32_t fw, uint32_t fh, enum sc_gpu_quality q, char *e,
-			     size_t el, enum sc_gpu_fail *why)
+static uint32_t g_mock_finest = 1; /* finest grid the mock GPU supports (4 = Turing) */
+static uint32_t g_created_grid;
+struct sc_gpu *sc_gpu_create(void *d, void *gt, void *tt, uint32_t fw, uint32_t fh, uint32_t grid,
+			     enum sc_gpu_quality q, char *e, size_t el, enum sc_gpu_fail *why)
 {
 	(void)d; (void)gt; (void)tt; (void)fw; (void)fh; (void)q;
 	if (g_gpu_fail) {
@@ -383,11 +390,19 @@ struct sc_gpu *sc_gpu_create(void *d, void *gt, void *tt, uint32_t fw, uint32_t 
 	*why = SC_GPU_FAIL_OTHER;
 	struct sc_gpu *g = calloc(1, sizeof(*g));
 	g->ref = -1;
-	g_ow = OW;
-	g_oh = OH;
+	g->grid = grid;
+	if (grid < g_mock_finest) {
+		g->grid = 4;
+		g->fallback = true;
+	}
+	g_created_grid = g->grid;
+	g_ow = (FW + g->grid - 1) / g->grid;
+	g_oh = (FH + g->grid - 1) / g->grid;
 	return g;
 }
 void sc_gpu_destroy(struct sc_gpu *g) { free(g); }
+uint32_t sc_gpu_grid(const struct sc_gpu *g) { return g->grid; }
+bool sc_gpu_grid_fallback(const struct sc_gpu *g) { return g->fallback; }
 bool sc_gpu_submit(struct sc_gpu *g, bool want_gray)
 {
 	g_submits++;
@@ -427,9 +442,9 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 	r->has_flow = g->sub_flow;
 	r->fwd = g->fwd;
 	r->bwd = g->bwd;
-	r->flow_pitch = OW * 4;
-	r->ow = OW;
-	r->oh = OH;
+	r->flow_pitch = (size_t)g_ow * 4;
+	r->ow = g_ow;
+	r->oh = g_oh;
 	r->has_gray = g->sub_gray;
 	r->gray_prev = g->gray[0];
 	r->gray_cur = g->gray[1];
@@ -648,6 +663,42 @@ int main(void)
 		CHECK(frozen <= 2, "no frozen ticks (%d)", frozen);
 		g_set_ghost = 1;
 		g_set_delay = 4;
+	}
+
+	{
+		/* "Motion detail": finer flow grids. The mock's motion is uniform per half of the
+		 * picture, so every grid must give exactly the same decisions and output. */
+		printf("\n[motion detail 4x4 / 2x2 / 1x1]\n");
+		const long long grids[3] = {4, 2, 1};
+		int draws[3];
+		double outw[3];
+		for (int c = 0; c < 3; c++) {
+			g_set_grid = grids[c];
+			g_all_log[0] = 0;
+			struct scenario sg = {"game 43 fps -> 60, depth motion", 43, 60, 20, 1, -1, -1, 600};
+			run(&sg, &iw, &ow);
+			draws[c] = g_interp_draws;
+			outw[c] = ow;
+			char want[64];
+			snprintf(want, sizeof(want), "motion detail %lldx%lld", grids[c], grids[c]);
+			CHECK(strstr(g_all_log, want) != NULL && g_created_grid == (uint32_t)grids[c],
+			      "uses %s (flow texture %ux%u)", want, g_ow, g_oh);
+			CHECK(strstr(g_all_log, "Flow prep avg") != NULL, "log reports flow prep time");
+		}
+		CHECK(draws[1] == draws[0] && draws[2] == draws[0] && outw[1] == outw[0] && outw[2] == outw[0],
+		      "same decisions and output at every grid (%d/%d/%d generated)", draws[0], draws[1], draws[2]);
+
+		/* a GPU without fine grids (RTX 20 / GTX 16): falls back to 4x4 and says so */
+		g_mock_finest = 4;
+		g_set_grid = 1;
+		g_all_log[0] = 0;
+		struct scenario st = {"game 43 fps -> 60, Finest asked on an RTX 20 card", 43, 60, 10, 1, -1, -1, 600};
+		run(&st, &iw, &ow);
+		CHECK(g_created_grid == 4 && strstr(g_all_log, "not available on this GPU") != NULL &&
+			      strstr(g_all_log, "motion detail 4x4") != NULL,
+		      "falls back to 4x4 with a warning, smoothing keeps working (%d generated)", g_interp_draws);
+		g_mock_finest = 1;
+		g_set_grid = 4;
 	}
 
 	{

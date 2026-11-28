@@ -30,6 +30,21 @@ extern "C" {
 void sfm_to_uv(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t oh, float sign, uint32_t flow_w, uint32_t flow_h,
 	       float *out);
 
+/*
+ * Average a finer raw flow grid (one vector per step x step pixels, step = 1 or 2)
+ * into the 4x4-pixel grid the analysis functions below expect: each 4x4 cell gets
+ * the mean of the finer vectors inside it. out is ow4 x oh4 vectors, pitch ow4 * 4
+ * bytes, where ow4 = (ow * step + 3) / 4 and oh4 likewise.
+ */
+void sfm_downsample_raw(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t oh, uint32_t step, uint8_t *out,
+			uint32_t ow4, uint32_t oh4);
+
+/*
+ * Flow width to use: the asked width, no wider than the source, and narrow enough that
+ * (width / grid) x (height / grid) stays within max_vectors. Always even.
+ */
+uint32_t sfm_flow_width(uint32_t asked, uint32_t src_w, uint32_t src_h, uint32_t grid, uint32_t max_vectors);
+
 struct sfm_motion {
 	double x, y;       /* median camera motion in flow-resolution pixels */
 	double confidence; /* fraction of vectors that agree with the median */
