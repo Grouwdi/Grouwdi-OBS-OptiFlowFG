@@ -481,8 +481,10 @@ struct sc_gpu {
 	uint8_t afwd[FW * 4 * FH], abwd[FW * 4 * FH];
 };
 static uint8_t g_tex_row[8192 * 2];
+static double g_fw_scale = 1.0; /* flow width in use / FW: the engine reports motion in its own pixels */
 static void fill_raw(uint8_t *raw, double px)
 {
+	px *= g_fw_scale;
 	for (int i = 0; i < (int)(g_ow * g_oh); i++) {
 		int row = i / (int)g_ow;
 		double v = (g_parallax && row < (int)g_oh / 2) ? px * 3.0 : px;
@@ -525,6 +527,7 @@ static void fill_gray(uint8_t *g, double pos, int content)
 				g[y * FW + x] = (uint8_t)(content * 53 + x + y);
 	}
 }
+static double g_mock_wait_ms; /* how long collect "waited" for the GPU */
 static int g_gpu_fail; /* 0 ok, else the enum sc_gpu_fail value to simulate */
 static int g_noisy_period, g_noisy_pairs;
 static uint32_t g_mock_finest = 1; /* finest grid the mock GPU supports (4 = Turing) */
@@ -532,7 +535,7 @@ static uint32_t g_created_grid;
 struct sc_gpu *sc_gpu_create(void *d, void *gt, void *tt, uint32_t fw, uint32_t fh, uint32_t grid,
 			     enum sc_gpu_quality q, char *e, size_t el, enum sc_gpu_fail *why)
 {
-	(void)d; (void)gt; (void)tt; (void)fw; (void)fh; (void)q;
+	(void)d; (void)gt; (void)tt; (void)q;
 	if (g_gpu_fail) {
 		*why = (enum sc_gpu_fail)g_gpu_fail;
 		snprintf(e, el, "%s", g_gpu_fail == SC_GPU_FAIL_NOT_NVIDIA ? "AMD Radeon RX 7900 XTX"
@@ -548,8 +551,9 @@ struct sc_gpu *sc_gpu_create(void *d, void *gt, void *tt, uint32_t fw, uint32_t 
 		g->fallback = true;
 	}
 	g_created_grid = g->grid;
-	g_ow = (FW + g->grid - 1) / g->grid;
-	g_oh = (FH + g->grid - 1) / g->grid;
+	g_fw_scale = (double)fw / FW;
+	g_ow = (fw + g->grid - 1) / g->grid; /* like the real engine: one vector per grid cell */
+	g_oh = (fh + g->grid - 1) / g->grid;
 	return g;
 }
 void sc_gpu_destroy(struct sc_gpu *g) { free(g); }
@@ -690,6 +694,7 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 	r->has_changed = g->sub_counted;
 	r->changed = g->count;
 	r->was_ready = true;
+	r->wait_ms = g_mock_wait_ms;
 	r->has_gray = g->sub_gray;
 	r->gray_prev = g->gray[0];
 	r->gray_cur = g->sub_gray_host ? g->gray[1] : NULL;
@@ -1072,6 +1077,29 @@ int main(void)
 		g_mock_finest = 1;
 		g_set_grid = 4;
 	}
+
+#ifdef OVERLOAD_W
+	{
+		/* overload guard: OBS waits ~17 ms per frame for the optical flow (settings too heavy
+		 * for the GPU): after two log windows the filter falls back to the smaller width */
+		printf("\n[overload guard]\n");
+		g_mock_wait_ms = 17.0;
+		g_all_log[0] = 0;
+		struct scenario sv = {"game 43 fps -> 60, optical flow too slow", 43, 60, 45, 1, -1, -1, 600};
+		run(&sv, &iw, &ow);
+		char want[64];
+		snprintf(want, sizeof(want), "Using width %d instead", OVERLOAD_W);
+		const char *w1 = strstr(g_all_log, want);
+		CHECK(w1 != NULL && strstr(w1 + 1, want) == NULL, "warns once and falls back to width %d", OVERLOAD_W);
+		snprintf(want, sizeof(want), "flow %dx", OVERLOAD_W);
+		CHECK(w1 && strstr(w1, want) != NULL && g_interp_draws > 100,
+		      "restarts at the smaller width and keeps smoothing (%d generated)", g_interp_draws);
+		g_mock_wait_ms = 0.0;
+		g_all_log[0] = 0;
+		run(&sv, &iw, &ow);
+		CHECK(strstr(g_all_log, "can't keep up") == NULL, "no fallback when the GPU keeps up");
+	}
+#endif
 
 	{
 		/* renamed from Grouwdi-OBS-FrameGen: a calibration saved under the old name is

@@ -91,6 +91,11 @@
 #define FG_GPU_CHECKS 0
 #endif
 
+#define OVERLOAD_WAIT_MS 8.0 /* average wait per frame that means OBS is dropping frames */
+#ifndef OVERLOAD_W
+#define OVERLOAD_W 1280 /* width the overload guard falls back to (the default width) */
+#endif
+
 #define DUP_MIN_DELTA 2
 #define DUP_MIN_PIXELS 8
 #define STATS_SECONDS 10
@@ -141,6 +146,8 @@ struct msm {
 	int fill_repeats; /* as used: limited by what the delay can see */
 	double snap; /* show a real frame when the in-between point is this close to it */
 	int flow_w_setting;
+	int overload_windows; /* log windows in a row in which OBS mostly waited for the optical flow */
+	bool overload_limit;  /* flow width held at 1280 because the full width was too slow here */
 	bool clean_on; /* 3x3 vector median on the flow */
 	bool occl_on;  /* visibility-weighted blend at occlusions */
 	bool fallback_on; /* cross-fade where the motion fails its round trip */
@@ -411,7 +418,9 @@ static bool init_gpu(struct msm *s)
 	uint32_t asked_w = (uint32_t)s->flow_w_setting;
 	if (asked_w > s->cx)
 		asked_w = s->cx;
-	uint32_t fw = sfm_flow_width((uint32_t)s->flow_w_setting, s->cx, s->cy, (uint32_t)s->grid_setting,
+	if (s->overload_limit && asked_w > OVERLOAD_W)
+		asked_w = OVERLOAD_W;
+	uint32_t fw = sfm_flow_width(asked_w, s->cx, s->cy, (uint32_t)s->grid_setting,
 				     MAX_FLOW_VECTORS);
 	uint32_t fh = (uint32_t)((double)s->cy * fw / s->cx + 0.5) & ~1u;
 	if (fw < 64 || fh < 64) {
@@ -1070,6 +1079,22 @@ static void log_stats(struct msm *s, uint64_t now)
 {
 	double secs = (double)(now - s->stats_start) / 1e9;
 	double avg_wait = s->n_new + s->n_repeat ? s->wait_sum / (double)(s->n_new + s->n_repeat) : 0.0;
+	/* Overload guard: a wait this long on every frame means the optical flow can't keep up
+	 * at these settings and OBS is losing frames. Two windows in a row: drop the motion
+	 * analysis width to 1280 (the default) and say so. */
+	if (avg_wait > OVERLOAD_WAIT_MS && s->fw > OVERLOAD_W && !s->overload_limit) {
+		if (++s->overload_windows >= 2) {
+			s->overload_limit = true;
+			s->reinit = true;
+			obs_log(LOG_WARNING,
+				"[%s] The optical flow can't keep up at motion analysis width %u (OBS waited %.1f ms per "
+				"frame and was losing frames). Using width %d instead. To avoid this, set Motion "
+				"analysis width to 1280, or use a coarser Motion detail or a faster Optical flow quality.",
+				obs_source_get_name(s->context), s->fw, avg_wait, OVERLOAD_W);
+		}
+	} else {
+		s->overload_windows = 0;
+	}
 	double avg_flowcpu = s->flowcpu_n ? s->flowcpu_sum / (double)s->flowcpu_n : 0.0;
 	const char *cal = s->calib.sign ? "done" : "waiting for camera motion";
 	struct dstr msg = {0};
@@ -1564,6 +1589,8 @@ static void msm_update(void *data, obs_data_t *settings)
 		s->delay_frames = SCT_MAX_LOOKAHEAD + 1;
 	s->quality = (int)obs_data_get_int(settings, S_QUALITY);
 	s->flow_w_setting = (int)obs_data_get_int(settings, S_FLOW_W);
+	s->overload_limit = false; /* new settings get a fresh chance */
+	s->overload_windows = 0;
 	s->clean_on = obs_data_get_bool(settings, S_CLEAN);
 	s->occl_on = obs_data_get_bool(settings, S_OCCL);
 	s->fallback_on = obs_data_get_bool(settings, S_FALLBACK);

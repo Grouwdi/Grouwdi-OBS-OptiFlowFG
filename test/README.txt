@@ -8,6 +8,7 @@ Motion Smoother filter (mock NVIDIA GPU):
   gcc -O2 -DSC_TEST_HARNESS -I../src -I../src/kernels -I$L -I/tmp/gen motion_harness.c ../src/motion-smoother-filter.c \
       ../src/sc-timing.c ../src/sc-flowmath.c ../src/sc-png.c stubs2.c $L/util/bmem.c $L/util/dstr.c $L/util/utf8.c \
       -lm -lpthread -o mh && ./mh
+  Add -DOVERLOAD_W=640 to test the overload guard, -DFG_DEV_TOOLS for the sample tool tests.
   Add -DFG_GPU_CHECKS=1 to test the (off by default) CUDA motion checks instead.
 Retiming engine against reference vectors:
   gcc -O2 -I../src timing_test.c ../src/sc-timing.c -lm -o tt && ./tt vectors/*.csv
