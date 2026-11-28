@@ -42,6 +42,13 @@ static void run(int fill_repeats, int delay)
 		while (b < n && !is_new[b])
 			b++;
 		int run = b - a - 1; /* repeats in this run */
+		{
+			/* diagnostics helper agrees with the pattern (lower bound while unseen) */
+			int rl = sct_run_length(&e, k, t);
+			int want = is_new[k] ? 0 : (b <= t ? run : t - a);
+			if (rl != want)
+				bad++;
+		}
 		if (is_new[k]) {
 			if (!(d.kind == SCT_PASS && d.a == k))
 				bad++;

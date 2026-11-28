@@ -27,6 +27,7 @@ extern "C" {
 
 #define SC_THUMB_W 128
 #define SC_THUMB_H 72
+#define SC_MAX_FLOW_TARGETS 16
 
 enum sc_gpu_quality { SC_GPU_FAST = 0, SC_GPU_MEDIUM = 1, SC_GPU_SLOW = 2 };
 
@@ -66,8 +67,17 @@ struct sc_gpu *sc_gpu_create(void *d3d11_device, void *gray_tex, void *thumb_tex
 			     uint32_t grid, enum sc_gpu_quality q, char *err, size_t err_len, enum sc_gpu_fail *why);
 void sc_gpu_destroy(struct sc_gpu *g);
 
-/* Queue copies of the two render targets and, if a reference exists, both flows. */
-bool sc_gpu_submit(struct sc_gpu *g, bool want_gray);
+/*
+ * Optional, after create: register the filter's raw flow textures (GS_RG16 =
+ * DXGI R16G16_UNORM, ow x oh, not dynamic) so flow can be copied into them on the GPU.
+ * tex01/tex10 are ID3D11Texture2D* arrays of n entries. Returns false if CUDA refuses;
+ * the filter then uploads flow from the CPU copy instead.
+ */
+bool sc_gpu_set_flow_targets(struct sc_gpu *g, void *const *tex01, void *const *tex10, int n);
+
+/* Queue copies of the two render targets and, if a reference exists, both flows.
+ * flow_target: index of the registered flow texture pair to fill on the GPU, or -1. */
+bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target);
 
 /* Wait for the last submit and expose its results (valid until the next submit). */
 bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r);

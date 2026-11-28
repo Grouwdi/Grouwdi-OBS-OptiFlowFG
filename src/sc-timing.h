@@ -93,6 +93,11 @@ void sct_push(struct sct_engine *e, int64_t tick, bool new_content, double gx, d
 /* Decide the output for tick k given t = newest pushed tick. */
 struct sct_decision sct_decide(struct sct_engine *e, int64_t k, int64_t t);
 
+/* For diagnostics: 0 if tick k showed a new frame, else the length of the run of repeats
+ * it belongs to. If the next new frame hasn't arrived by tick t, returns the length so far
+ * (t - frame), a lower bound. -1 if tick k is unknown. */
+int sct_run_length(const struct sct_engine *e, int64_t k, int64_t t);
+
 #ifdef __cplusplus
 }
 #endif

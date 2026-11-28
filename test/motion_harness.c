@@ -38,8 +38,10 @@ struct gs_texture {
 	int content;
 	double pos;
 	bool is_flow;
-	float flow_uv_x; /* center vector, after upload */
+	float flow_uv_x; /* center vector, after upload (RG32F) or the prep pass */
 	int uploads;
+	bool rg16;  /* raw NVIDIA flow texture */
+	int raw_x;  /* its center vector, raw units */
 };
 struct gs_texture_render {
 	struct gs_texture tex;
@@ -133,6 +135,7 @@ gs_texture_t *gs_texture_create(uint32_t w, uint32_t h, enum gs_color_format f, 
 	(void)w; (void)h; (void)l; (void)d; (void)fl;
 	struct gs_texture *t = calloc(1, sizeof(*t));
 	t->is_flow = f == GS_RG32F;
+	t->rg16 = f == GS_RG16;
 	return t;
 }
 void gs_texture_destroy(gs_texture_t *t) { free(t); }
@@ -141,6 +144,13 @@ static uint32_t g_ow, g_oh;
 void gs_texture_set_image(gs_texture_t *t, const uint8_t *data, uint32_t linesize, bool flip)
 {
 	(void)flip;
+	if (t->rg16) { /* CPU fallback path: raw int16 pairs as NVIDIA wrote them */
+		int16_t v;
+		memcpy(&v, data + (size_t)(g_oh / 2) * linesize + (size_t)(g_ow / 2) * 4, 2);
+		t->raw_x = v;
+		t->uploads++;
+		return;
+	}
 	const float *f = (const float *)data;
 	size_t c = (size_t)(g_oh / 2) * (linesize / sizeof(float)) + (g_ow / 2) * 2;
 	t->flow_uv_x = f[c];
@@ -171,7 +181,11 @@ enum gs_color_space gs_get_color_space(void) { return GS_CS_SRGB; }
 float obs_get_video_sdr_white_level(void) { return 300.0f; }
 gs_effect_t *obs_get_base_effect(enum obs_base_effect e) { (void)e; return &g_default_effect; }
 static struct gs_effect_param P_image = {"image"}, P_image0 = {"image0"}, P_image1 = {"image1"},
-			      P_flow01 = {"flow01"}, P_flow10 = {"flow10"}, P_alpha = {"alpha"}, P_other = {"x"};
+			      P_flow01 = {"flow01"}, P_flow10 = {"flow10"}, P_alpha = {"alpha"}, P_other = {"x"},
+			      P_raw = {"rawflow"}, P_scale = {"flow_scale"};
+static struct gs_texture *g_b_raw;
+static float g_b_scale_x;
+static int g_prep_draws;
 gs_eparam_t *gs_effect_get_param_by_name(const gs_effect_t *e, const char *n)
 {
 	(void)e;
@@ -187,6 +201,10 @@ gs_eparam_t *gs_effect_get_param_by_name(const gs_effect_t *e, const char *n)
 		return &P_flow10;
 	if (!strcmp(n, "alpha"))
 		return &P_alpha;
+	if (!strcmp(n, "rawflow"))
+		return &P_raw;
+	if (!strcmp(n, "flow_scale"))
+		return &P_scale;
 	return &P_other;
 }
 static void bind(gs_eparam_t *p, gs_texture_t *t)
@@ -199,6 +217,8 @@ static void bind(gs_eparam_t *p, gs_texture_t *t)
 		g_b_image1 = t;
 	else if (p == &P_flow01)
 		g_b_flow01 = t;
+	else if (p == &P_raw)
+		g_b_raw = t;
 }
 void gs_effect_set_texture(gs_eparam_t *p, gs_texture_t *t) { bind(p, t); }
 void gs_effect_set_texture_srgb(gs_eparam_t *p, gs_texture_t *t) { bind(p, t); }
@@ -207,7 +227,11 @@ void gs_effect_set_float(gs_eparam_t *p, float v)
 	if (p == &P_alpha)
 		g_b_alpha = v;
 }
-void gs_effect_set_vec2(gs_eparam_t *p, const struct vec2 *v) { (void)p; (void)v; }
+void gs_effect_set_vec2(gs_eparam_t *p, const struct vec2 *v)
+{
+	if (p == &P_scale)
+		g_b_scale_x = v->x;
+}
 static int g_loop_state;
 bool gs_effect_loop(gs_effect_t *e, const char *tech)
 {
@@ -220,6 +244,15 @@ static struct gs_texrender *g_out_tr_seen;
 void gs_draw_sprite(gs_texture_t *tex, uint32_t flip, uint32_t w, uint32_t h)
 {
 	(void)flip; (void)w; (void)h;
+	if (!g_cur_tr && g_rt && !strcmp(g_tech, "FlowPrep")) {
+		/* raw int16 (1/32 px) -> UV units with the calibrated sign */
+		if (g_b_raw && g_b_raw->uploads) {
+			g_rt->flow_uv_x = (float)g_b_raw->raw_x * g_b_scale_x;
+			g_rt->uploads++;
+		}
+		g_prep_draws++;
+		return;
+	}
 	if (!g_cur_tr) {
 		/* comparison downscale: a plain copy into a render target */
 		if (g_rt && !strcmp(g_tech, "Draw") && g_b_image) {
@@ -284,12 +317,27 @@ size_t obs_property_list_add_int(obs_property_t *p, const char *n, long long v) 
 obs_property_t *obs_properties_add_text(obs_properties_t *p, const char *a, const char *b, enum obs_text_type t)
 { (void)p; (void)a; (void)b; (void)t; return NULL; }
 void obs_property_text_set_info_word_wrap(obs_property_t *p, bool w) { (void)p; (void)w; }
-static obs_property_clicked_t g_button_cb, g_recalib_cb;
+static obs_property_clicked_t g_button_cb, g_recalib_cb, g_samples_cb;
+static bool g_set_clean = true, g_set_occl = false;
+bool obs_data_get_bool(obs_data_t *d, const char *n)
+{
+	(void)d;
+	if (!strcmp(n, "flow_cleanup"))
+		return g_set_clean;
+	if (!strcmp(n, "occlusion_blend"))
+		return g_set_occl;
+	return false;
+}
+void obs_data_set_default_bool(obs_data_t *d, const char *n, bool v) { (void)d; (void)n; (void)v; }
+obs_property_t *obs_properties_add_bool(obs_properties_t *p, const char *n, const char *d)
+{ (void)p; (void)n; (void)d; return NULL; }
 obs_property_t *obs_properties_add_button(obs_properties_t *p, const char *n, const char *t, obs_property_clicked_t cb)
 {
 	(void)p; (void)t;
 	if (!strcmp(n, "recalibrate"))
 		g_recalib_cb = cb;
+	else if (!strcmp(n, "save_samples"))
+		g_samples_cb = cb;
 	else
 		g_button_cb = cb;
 	return NULL;
@@ -308,20 +356,80 @@ bool obs_data_save_json_safe(obs_data_t *d, const char *f, const char *t, const 
 	g_cal_saves++;
 	return true;
 }
-char *obs_module_get_config_path(obs_module_t *m, const char *f) { (void)m; return bstrdup(f); }
+static const char *g_cfg_prefix = ""; /* sample frames are real files under this folder */
+char *obs_module_get_config_path(obs_module_t *m, const char *f)
+{
+	(void)m;
+	size_t n = strlen(g_cfg_prefix) + strlen(f) + 1;
+	char *p = bmalloc(n);
+	snprintf(p, n, "%s%s", g_cfg_prefix, f);
+	return p;
+}
 void obs_source_update_properties(obs_source_t *s) { (void)s; }
 int os_mkdirs(const char *p) { (void)p; return 0; }
 static char *g_written;
 static size_t g_written_len;
 bool os_quick_write_utf8_file(const char *path, const char *str, size_t len, bool marker)
 {
-	(void)path; (void)marker;
+	(void)marker;
+	if (path && !strncmp(path, "/tmp/mh_cfg/", 12)) { /* sample info files: real files */
+		FILE *fp = fopen(path, "wb");
+		if (!fp)
+			return false;
+		fwrite(str, 1, len, fp);
+		fclose(fp);
+		return true;
+	}
 	bfree(g_written);
 	g_written = bmemdup(str, len + 1);
 	g_written[len] = 0;
 	g_written_len = len;
 	return true;
 }
+
+/* stage surfaces: a "copy" of the texture, read back as a solid image whose red
+ * channel is the frame's content id and green its position (for the sample test) */
+struct gs_stage_surface {
+	uint32_t w, h;
+	int content;
+	double pos;
+	uint8_t *buf;
+};
+static int g_stage_maps;
+gs_stagesurf_t *gs_stagesurface_create(uint32_t w, uint32_t h, enum gs_color_format f)
+{
+	(void)f;
+	struct gs_stage_surface *st = calloc(1, sizeof(*st));
+	st->w = w;
+	st->h = h;
+	st->buf = malloc((size_t)w * h * 4);
+	return st;
+}
+void gs_stagesurface_destroy(gs_stagesurf_t *st)
+{
+	if (st)
+		free(st->buf);
+	free(st);
+}
+void gs_stage_texture(gs_stagesurf_t *st, gs_texture_t *t)
+{
+	st->content = t->content;
+	st->pos = t->pos;
+}
+bool gs_stagesurface_map(gs_stagesurf_t *st, uint8_t **data, uint32_t *ls)
+{
+	for (size_t i = 0; i < (size_t)st->w * st->h; i++) {
+		st->buf[i * 4 + 0] = (uint8_t)st->content;
+		st->buf[i * 4 + 1] = (uint8_t)((long)lround(st->pos) & 255);
+		st->buf[i * 4 + 2] = 7;
+		st->buf[i * 4 + 3] = 255;
+	}
+	*data = st->buf;
+	*ls = st->w * 4;
+	g_stage_maps++;
+	return true;
+}
+void gs_stagesurface_unmap(gs_stagesurf_t *st) { (void)st; }
 
 /* ================= mock NVIDIA GPU layer ================= */
 #define FW 1280
@@ -338,6 +446,8 @@ struct sc_gpu {
 	uint8_t fwd[FW * 4 * FH], bwd[FW * 4 * FH]; /* big enough for a 1x1 grid */
 	uint32_t grid;
 	bool fallback;
+	struct gs_texture *ft01[SC_MAX_FLOW_TARGETS], *ft10[SC_MAX_FLOW_TARGETS];
+	int n_ft;
 	uint8_t gray[2][FW * FH];
 };
 static uint8_t g_tex_row[8192 * 2];
@@ -402,8 +512,21 @@ struct sc_gpu *sc_gpu_create(void *d, void *gt, void *tt, uint32_t fw, uint32_t 
 }
 void sc_gpu_destroy(struct sc_gpu *g) { free(g); }
 uint32_t sc_gpu_grid(const struct sc_gpu *g) { return g->grid; }
+static bool g_mock_direct = true; /* CUDA accepts the flow textures */
+static int g_direct_copies;
+bool sc_gpu_set_flow_targets(struct sc_gpu *g, void *const *t01, void *const *t10, int n)
+{
+	if (!g_mock_direct)
+		return false;
+	for (int i = 0; i < n; i++) {
+		g->ft01[i] = t01[i];
+		g->ft10[i] = t10[i];
+	}
+	g->n_ft = n;
+	return true;
+}
 bool sc_gpu_grid_fallback(const struct sc_gpu *g) { return g->fallback; }
-bool sc_gpu_submit(struct sc_gpu *g, bool want_gray)
+bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 {
 	g_submits++;
 	g->pos[g->cur] = g_world_pos;
@@ -428,6 +551,17 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray)
 		}
 		if (g->sub_gray)
 			fill_gray(g->gray[0], pr, g->content[g->ref]);
+		if (flow_target >= 0) { /* GPU copy straight into the slot's raw textures */
+			size_t c = ((size_t)(g_oh / 2) * g_ow + g_ow / 2) * 4;
+			int16_t v0, v1;
+			memcpy(&v0, g->fwd + c, 2);
+			memcpy(&v1, g->bwd + c, 2);
+			g->ft01[flow_target]->raw_x = v0;
+			g->ft01[flow_target]->uploads++;
+			g->ft10[flow_target]->raw_x = v1;
+			g->ft10[flow_target]->uploads++;
+			g_direct_copies++;
+		}
 	}
 	g->submitted = true;
 	return true;
@@ -469,6 +603,7 @@ const char *sc_gpu_error(const struct sc_gpu *g) { (void)g; return "mock"; }
 extern struct obs_source_info motion_smoother_filter;
 
 /* ================= scenarios ================= */
+static int g_press_samples_at = -1;
 static int fails;
 #define CHECK(c, ...)                                     \
 	do {                                              \
@@ -531,6 +666,12 @@ static void run(const struct scenario *sc, double *in_worst, double *out_worst)
 		g_world_content = content;
 		(void)last_content;
 
+		if (t == g_press_samples_at) {
+			obs_properties_t *pp = motion_smoother_filter.get_properties(f); /* registers the buttons */
+			(void)pp;
+			if (g_samples_cb)
+				g_samples_cb(NULL, NULL, f);
+		}
 		motion_smoother_filter.video_tick(f, 1.0f / 60.0f);
 		if (t >= sc->hide_from && t < sc->hide_to)
 			continue;
@@ -666,6 +807,56 @@ int main(void)
 	}
 
 	{
+		/* "Save sample frames": 3 sets of before / generated / after, written as PNGs */
+		printf("\n[save sample frames]\n");
+		if (system("rm -rf /tmp/mh_cfg && mkdir -p /tmp/mh_cfg/samples") != 0)
+			printf("  (could not prepare /tmp/mh_cfg)\n");
+		g_cfg_prefix = "/tmp/mh_cfg/";
+		g_all_log[0] = 0;
+		g_stage_maps = 0;
+		struct scenario ss = {"game 43 fps -> 60, samples requested", 43, 60, 8, 1, -1, -1, 600};
+		g_press_samples_at = 120;
+		run(&ss, &iw, &ow);
+		g_press_samples_at = -1;
+		int sets = 0;
+		for (const char *p = g_all_log; (p = strstr(p, "] sample set ")) != NULL; p++)
+			sets++;
+		CHECK(sets == 3 && g_stage_maps == 9, "3 sample sets saved (%d logged, %d frames read back)", sets,
+		      g_stage_maps);
+		int pngs = system("test $(ls /tmp/mh_cfg/samples/*.png | wc -l) -eq 9 && "
+				  "test $(ls /tmp/mh_cfg/samples/*_info.txt | wc -l) -eq 3");
+		CHECK(pngs == 0, "9 PNG files and 3 info files written");
+		g_cfg_prefix = "";
+	}
+
+	{
+		/* flow path: straight from NVIDIA's engine into the textures, or the CPU copy */
+		printf("\n[flow path: GPU direct / CPU copy]\n");
+		g_all_log[0] = 0;
+		g_direct_copies = 0;
+		g_prep_draws = 0;
+		struct scenario sd = {"game 43 fps -> 60, depth motion, GPU direct", 43, 60, 10, 1, -1, -1, 600};
+		run(&sd, &iw, &ow);
+		CHECK(strstr(g_all_log, "Flow path: stays on the GPU") != NULL && g_direct_copies > 300 &&
+			      g_prep_draws > 300,
+		      "GPU direct path used (%d GPU copies, %d prep passes)", g_direct_copies, g_prep_draws);
+		int direct_draws = g_interp_draws;
+		g_mock_direct = false;
+		g_all_log[0] = 0;
+		g_direct_copies = 0;
+		struct scenario sc = {"game 43 fps -> 60, depth motion, CPU copy", 43, 60, 10, 1, -1, -1, 600};
+		run(&sc, &iw, &ow);
+		CHECK(strstr(g_all_log, "Flow path: CPU copy") != NULL && strstr(g_all_log, "not available here") &&
+			      g_direct_copies == 0,
+		      "falls back to the CPU copy when CUDA refuses the textures, and says so");
+		CHECK(g_interp_draws == direct_draws, "both paths produce the same frames (%d / %d generated)",
+		      direct_draws, g_interp_draws);
+		g_mock_direct = true;
+		CHECK(strstr(g_all_log, "Vector cleanup on, occlusion blend off") != NULL,
+		      "defaults: vector cleanup on, occlusion blend off");
+	}
+
+	{
 		/* "Motion detail": finer flow grids. The mock's motion is uniform per half of the
 		 * picture, so every grid must give exactly the same decisions and output. */
 		printf("\n[motion detail 4x4 / 2x2 / 1x1]\n");
@@ -721,6 +912,24 @@ int main(void)
 					frozen++;
 			if (c == 1)
 				CHECK(frozen == 0, "runs of 3 filled: no frozen ticks after start-up (%d)", frozen);
+			{
+				/* log line: repeats by run length, filled vs total (last full interval) */
+				const char *ln = NULL, *p = g_all_log;
+				while ((p = strstr(p, "by run length")) != NULL)
+					ln = p++;
+				unsigned f[5] = {0}, n[5] = {0};
+				bool parsed = ln && sscanf(strstr(ln, "filled "), "filled %u/%u/%u/%u/%u of %u/%u/%u/%u/%u",
+							   &f[0], &f[1], &f[2], &f[3], &f[4], &n[0], &n[1], &n[2], &n[3],
+							   &n[4]) == 10;
+				if (c == 0)
+					CHECK(parsed && n[2] > 100 && f[2] == 0 && n[0] + n[1] + n[3] + n[4] == 0,
+					      "log: runs of 3 counted and left unfilled at the default (%u of %u)", f[2], n[2]);
+				if (c == 1)
+					CHECK(parsed && n[2] > 100 && f[2] + 20 >= n[2],
+					      "log: runs of 3 filled with fill up to 3 (%u of %u; the interval includes "
+					      "start-up)",
+					      f[2], n[2]);
+			}
 			if (c == 2)
 				CHECK(strstr(g_all_log, "only allows 2") != NULL &&
 					      strstr(g_all_log, "fill up to 2 repeats") != NULL,

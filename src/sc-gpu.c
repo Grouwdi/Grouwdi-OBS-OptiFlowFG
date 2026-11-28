@@ -94,6 +94,9 @@ struct sc_gpu {
 	NvOFHandle hof;
 
 	CUgraphicsResource res[2];            /* 0 = gray, 1 = thumb */
+	/* optional: the filter's raw flow textures, filled straight from the GPU (no CPU trip) */
+	CUgraphicsResource flow_res[SC_MAX_FLOW_TARGETS][2];
+	int n_flow_targets;
 	NvOFGPUBufferHandle in[2];            /* two input slots, CUarray */
 	NvOFGPUBufferHandle out_fwd, out_bwd; /* CUdeviceptr */
 	NV_OF_CUDA_BUFFER_STRIDE_INFO out_stride;
@@ -245,6 +248,8 @@ static uint32_t cap_scalar(struct sc_gpu *g, NV_OF_CAPS which)
 		return 0;
 	return vals[0];
 }
+
+static void unregister_flow_targets(struct sc_gpu *g);
 
 /* Undo a failed init_flow (session and its buffers), so it can be tried again. */
 static void free_flow(struct sc_gpu *g)
@@ -465,6 +470,7 @@ void sc_gpu_destroy(struct sc_gpu *g)
 		for (int i = 0; i < 2; i++)
 			if (g->res[i])
 				g->cu.cuGraphicsUnregisterResource(g->res[i]);
+		unregister_flow_targets(g);
 		if (g->h_thumb)
 			g->cu.cuMemFreeHost(g->h_thumb);
 		if (g->h_fwd)
@@ -492,7 +498,43 @@ static bool copy2d(struct sc_gpu *g, CUDA_MEMCPY2D *c, const char *what)
 	return cu_ok(g, g->cu.cuMemcpy2DAsync(c, g->stream), what);
 }
 
-bool sc_gpu_submit(struct sc_gpu *g, bool want_gray)
+static void unregister_flow_targets(struct sc_gpu *g)
+{
+	for (int i = 0; i < g->n_flow_targets; i++)
+		for (int j = 0; j < 2; j++)
+			if (g->flow_res[i][j]) {
+				g->cu.cuGraphicsUnregisterResource(g->flow_res[i][j]);
+				g->flow_res[i][j] = NULL;
+			}
+	g->n_flow_targets = 0;
+}
+
+bool sc_gpu_set_flow_targets(struct sc_gpu *g, void *const *tex01, void *const *tex10, int n)
+{
+	CUcontext dummy;
+	if (n > SC_MAX_FLOW_TARGETS) {
+		set_err(g, "too many flow targets (%d)", n);
+		return false;
+	}
+	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
+		return false;
+	bool ok = true;
+	for (int i = 0; i < n && ok; i++) {
+		g->n_flow_targets = i + 1;
+		ok = cu_ok(g, g->cu.cuGraphicsD3D11RegisterResource(&g->flow_res[i][0], tex01[i],
+								     CU_GRAPHICS_REGISTER_FLAGS_NONE),
+			   "register flow texture") &&
+		     cu_ok(g, g->cu.cuGraphicsD3D11RegisterResource(&g->flow_res[i][1], tex10[i],
+								     CU_GRAPHICS_REGISTER_FLAGS_NONE),
+			   "register flow texture");
+	}
+	if (!ok)
+		unregister_flow_targets(g);
+	g->cu.cuCtxPopCurrent(&dummy);
+	return ok;
+}
+
+bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 {
 	CUcontext dummy;
 	CUarray gray_arr = NULL, thumb_arr = NULL;
@@ -571,6 +613,34 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray)
 		out.outputBuffer = g->out_bwd;
 		if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (backward)"))
 			goto done;
+
+		/* straight into the filter's raw flow textures, staying on the GPU */
+		if (flow_target >= 0 && flow_target < g->n_flow_targets) {
+			CUgraphicsResource *fr = g->flow_res[flow_target];
+			if (!cu_ok(g, g->cu.cuGraphicsMapResources(2, fr, g->stream), "map flow textures"))
+				goto done;
+			CUarray arr[2] = {NULL, NULL};
+			bool fok = cu_ok(g, g->cu.cuGraphicsSubResourceGetMappedArray(&arr[0], fr[0], 0, 0),
+					 "get flow array") &&
+				   cu_ok(g, g->cu.cuGraphicsSubResourceGetMappedArray(&arr[1], fr[1], 0, 0),
+					 "get flow array");
+			NvOFGPUBufferHandle src[2] = {g->out_fwd, g->out_bwd};
+			for (int i = 0; i < 2 && fok; i++) {
+				memset(&c, 0, sizeof(c));
+				c.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+				c.srcDevice = g->of.nvOFGPUBufferGetCUdeviceptr(src[i]);
+				c.srcPitch = g->out_stride.strideInfo[0].strideXInBytes;
+				c.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+				c.dstArray = arr[i];
+				c.WidthInBytes = (size_t)g->ow * 4;
+				c.Height = g->oh;
+				fok = copy2d(g, &c, "copy flow to texture");
+			}
+			/* unmap orders the copies before OBS's next use of the textures */
+			bool uok = cu_ok(g, g->cu.cuGraphicsUnmapResources(2, fr, g->stream), "unmap flow textures");
+			if (!fok || !uok)
+				goto done;
+		}
 
 		const size_t pitch = g->out_stride.strideInfo[0].strideXInBytes;
 		NvOFGPUBufferHandle outs[2] = {g->out_fwd, g->out_bwd};

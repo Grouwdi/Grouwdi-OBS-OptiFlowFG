@@ -311,6 +311,24 @@ static struct sct_decision repeat_fill(struct sct_engine *e, int64_t k, int64_t 
 	return d;
 }
 
+int sct_run_length(const struct sct_engine *e, int64_t k, int64_t t)
+{
+	int64_t visible;
+	if (!get_visible(e, k, &visible))
+		return -1;
+	if (visible == k)
+		return 0;
+	for (int i = 0; i < e->count; i++) {
+		const struct sct_frame *f = &e->frames[(e->first + i) % SCT_FRAMES];
+		if (f->tick != visible)
+			continue;
+		if (i + 1 < e->count)
+			return (int)(e->frames[(e->first + i + 1) % SCT_FRAMES].tick - visible - 1);
+		return (int)(t - visible);
+	}
+	return -1;
+}
+
 struct sct_decision sct_decide(struct sct_engine *e, int64_t k, int64_t t)
 {
 	struct sct_decision d = {SCT_NONE, 0, 0, 0.0, SCT_MODE_NONE};

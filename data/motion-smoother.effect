@@ -6,7 +6,13 @@
 //   F_a0 = -(1-a)*a*F01 + a^2*F10       (where pixel p came from in image0)
 //   F_a1 = (1-a)^2*F01 - a*(1-a)*F10    (where pixel p came from in image1)
 //   out  = (1-a)*image0(p + F_a0) + a*image1(p + F_a1)
-// plus a per-pixel static check so HUD / overlay pixels are not dragged along.
+// plus a per-pixel static check so HUD / overlay pixels are not dragged along,
+// and (optional, occl_on) forward/backward visibility weights at occlusions, same
+// math as reference/eval_ghost.py blend_visibility().
+//
+// FlowPrep: NVIDIA's raw flow (int16 x,y in 1/32 pixel, stored in an RG16 UNORM
+// texture) -> UV-unit flow, with an optional 3x3 vector median that replaces a
+// stray vector by the neighbor that agrees best with the rest (clean_on).
 //
 // Gray: luma of image, downscaled with a 4-tap filter, for optical flow.
 
@@ -18,9 +24,21 @@ uniform texture2d flow01;
 uniform texture2d flow10;
 uniform float alpha;
 uniform float2 src_texel; // 1 / source size, for the Gray downscale
+uniform texture2d rawflow;
+uniform float2 flow_scale; // calibrated sign / 32 / flow size: raw units -> UV units
+uniform float2 raw_texel;  // 1 / raw flow grid size
+uniform float clean_on;    // 1 = 3x3 vector median
+uniform float occl_on;     // 1 = visibility-weighted blend at occlusions
+uniform float2 flow_px;    // flow resolution in pixels, for the occlusion tolerance
 
 sampler_state lin_clamp {
 	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state pt_clamp {
+	Filter   = Point;
 	AddressU = Clamp;
 	AddressV = Clamp;
 };
@@ -64,7 +82,68 @@ float4 PSInterp(VertInOut vert_in) : TARGET
 	float ew = dot(abs(enc(w0.rgb) - enc(w1.rgb)), float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0));
 	float ez = dot(abs(enc(z0.rgb) - enc(z1.rgb)), float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0));
 	float ks = smoothstep(0.0, 0.04, ew - ez);
-	return lerp(lerp(w0, w1, a), lerp(z0, z1, a), ks);
+
+	float k0 = 1.0 - a;
+	float k1 = a;
+	if (occl_on > 0.5) {
+		// how well each frame's sample survives a forward/backward round trip:
+		// a pixel hidden in the other frame fails it, so lean on the frame that sees it
+		float2 q0 = uv + fa0;
+		float2 g01 = flow01.Sample(lin_clamp, q0).xy;
+		float2 r0 = flow10.Sample(lin_clamp, q0 + g01).xy;
+		float e0 = length((g01 + r0) * flow_px) * 0.5;
+		float2 q1 = uv + fa1;
+		float2 g10 = flow10.Sample(lin_clamp, q1).xy;
+		float2 r1 = flow01.Sample(lin_clamp, q1 + g10).xy;
+		float e1 = length((g10 + r1) * flow_px) * 0.5;
+		k0 = k0 / (1.0 + e0 * e0) + 0.0001;
+		k1 = k1 / (1.0 + e1 * e1) + 0.0001;
+	}
+	float4 warped = (k0 * w0 + k1 * w1) / (k0 + k1);
+	return lerp(warped, lerp(z0, z1, a), ks);
+}
+
+float2 decode_flow(float2 uv)
+{
+	float2 b = floor(rawflow.Sample(pt_clamp, uv).xy * 65535.0 + 0.5);
+	b = b - 65536.0 * step(32768.0, b); // int16 two's complement
+	return b * flow_scale;
+}
+
+float cost9(float2 v, float2 a, float2 b, float2 c, float2 d, float2 e, float2 f, float2 g, float2 h, float2 i)
+{
+	return length(v - a) + length(v - b) + length(v - c) + length(v - d) + length(v - e) + length(v - f) +
+	       length(v - g) + length(v - h) + length(v - i);
+}
+
+float4 PSFlowPrep(VertInOut vert_in) : TARGET
+{
+	float2 uv = vert_in.uv;
+	float2 t = raw_texel;
+	float2 v4 = decode_flow(uv);
+	if (clean_on < 0.5)
+		return float4(v4, 0.0, 1.0);
+	float2 v0 = decode_flow(uv + float2(-t.x, -t.y));
+	float2 v1 = decode_flow(uv + float2(0.0, -t.y));
+	float2 v2 = decode_flow(uv + float2(t.x, -t.y));
+	float2 v3 = decode_flow(uv + float2(-t.x, 0.0));
+	float2 v5 = decode_flow(uv + float2(t.x, 0.0));
+	float2 v6 = decode_flow(uv + float2(-t.x, t.y));
+	float2 v7 = decode_flow(uv + float2(0.0, t.y));
+	float2 v8 = decode_flow(uv + float2(t.x, t.y));
+	// vector median: the vector closest to all the others (keeps motion edges sharp)
+	float2 best = v4;
+	float bc = cost9(v4, v0, v1, v2, v3, v4, v5, v6, v7, v8);
+	float c;
+	c = cost9(v0, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v0; }
+	c = cost9(v1, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v1; }
+	c = cost9(v2, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v2; }
+	c = cost9(v3, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v3; }
+	c = cost9(v5, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v5; }
+	c = cost9(v6, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v6; }
+	c = cost9(v7, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v7; }
+	c = cost9(v8, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v8; }
+	return float4(best, 0.0, 1.0);
 }
 
 float4 PSGray(VertInOut vert_in) : TARGET
@@ -86,6 +165,15 @@ technique Interp
 	{
 		vertex_shader = VSDefault(vert_in);
 		pixel_shader  = PSInterp(vert_in);
+	}
+}
+
+technique FlowPrep
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSFlowPrep(vert_in);
 	}
 }
 

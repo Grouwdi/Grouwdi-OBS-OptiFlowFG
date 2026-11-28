@@ -97,3 +97,8 @@ obs_data_create_from_json_file
 obs_data_release
 obs_data_set_int
 obs_data_save_json_safe
+gs_stage_texture
+gs_stagesurface_create
+gs_stagesurface_destroy
+gs_stagesurface_map
+gs_stagesurface_unmap

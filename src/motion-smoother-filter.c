@@ -38,17 +38,22 @@
 #include "plugin-support.h"
 #include "sc-flowmath.h"
 #include "sc-gpu.h"
+#include "sc-png.h"
 #include "sc-timing.h"
 
 #define S_DELAY "delay_frames"
 #define S_QUALITY "flow_quality"
 #define S_FLOW_W "flow_width"
 #define S_FLOW_GRID "flow_detail"
+#define S_CLEAN "flow_cleanup"
+#define S_OCCL "occlusion_blend"
 #define S_STATUS "status"
 #define S_GHOST "ghost_vs_smooth"
 #define S_FILL_MAX "fill_max_repeats"
 #define S_TRACE "record_trace"
 #define S_RECALIB "recalibrate"
+#define S_SAMPLES "save_samples"
+#define SAMPLE_SETS 3
 #define CALIB_FILE "calibration.json"
 #define TRACE_TICKS 3600 /* 60 s at 60 fps */
 /* finer motion detail costs CPU time and upload bandwidth per vector: keep the count at or
@@ -66,7 +71,8 @@
 
 struct slot {
 	gs_texrender_t *tr;
-	gs_texture_t *f01, *f10; /* flow from the previous new frame to this one (UV units) */
+	gs_texture_t *r01, *r10; /* raw NVIDIA flow (RG16), from the GPU directly or uploaded */
+	gs_texture_t *f01, *f10; /* flow from the previous new frame to this one (UV units, cleaned) */
 	int64_t id;              /* tick it first appeared */
 	bool used;
 	bool has_flow;
@@ -102,12 +108,15 @@ struct msm {
 	int fill_repeats; /* as used: limited by what the delay can see */
 	double snap; /* show a real frame when the in-between point is this close to it */
 	int flow_w_setting;
+	bool clean_on; /* 3x3 vector median on the flow */
+	bool occl_on;  /* visibility-weighted blend at occlusions */
 	int grid_setting; /* motion detail: pixels per flow vector asked for (4, 2 or 1) */
 
 	/* state (graphics thread) */
 	bool ready, failed, active, processed;
 	uint32_t cx, cy, fw, fh, ow, oh;
 	uint32_t grid;     /* pixels per flow vector in use */
+	bool gpu_direct;   /* flow goes straight from NVIDIA's engine into the textures */
 	uint32_t ow4, oh4; /* the same flow as a 4x4-pixel grid, for motion analysis */
 	uint8_t *raw4_fwd, *raw4_bwd; /* finer grids averaged to 4x4 (only when grid < 4) */
 	struct sc_gpu *gpu;
@@ -129,15 +138,26 @@ struct msm {
 	struct sct_engine eng;
 	struct sfm_calib calib;
 	struct sfm_cut cut;
-	float *uv, *scratch;
+	float *scratch;
 
 	/* stats */
 	uint64_t stats_start;
 	uint32_t n_ticks, n_new, n_repeat, n_interp, n_pass;
 	uint32_t n_pan, n_cad, n_fill, n_cuts, n_snapped;
 	double wait_sum, wait_max;
+	uint32_t run_total[6], run_filled[6]; /* repeat frames by run length 1..4, 5+ (index 5) */
 	double flowcpu_sum, flowcpu_max; /* ms spent preparing flow for the GPU, per new frame */
 	uint32_t flowcpu_n;
+
+	/* "Save sample frames": real before / generated / real after, SAMPLE_SETS times */
+	volatile bool sample_request;
+	int sample_sets_left, sample_set;
+	bool sample_staged;
+	uint64_t sample_last_ns;
+	gs_stagesurf_t *stage[3];
+	double sample_alpha;
+	int sample_mode;
+	char sample_stamp[32];
 
 	pthread_mutex_t status_mutex;
 	struct dstr status;
@@ -175,15 +195,21 @@ static void free_gpu(struct msm *s)
 		gs_texrender_destroy(s->slots[i].tr);
 		gs_texture_destroy(s->slots[i].f01);
 		gs_texture_destroy(s->slots[i].f10);
+		gs_texture_destroy(s->slots[i].r01);
+		gs_texture_destroy(s->slots[i].r10);
 		memset(&s->slots[i], 0, sizeof(s->slots[i]));
 	}
-	bfree(s->uv);
 	bfree(s->scratch);
 	bfree(s->prev_gray);
 	bfree(s->raw4_fwd);
 	bfree(s->raw4_bwd);
+	for (int i = 0; i < 3; i++) {
+		gs_stagesurface_destroy(s->stage[i]);
+		s->stage[i] = NULL;
+	}
+	s->sample_staged = false;
 	s->raw4_fwd = s->raw4_bwd = NULL;
-	s->uv = s->scratch = NULL;
+	s->scratch = NULL;
 	s->prev_gray = NULL;
 	s->ready = false;
 }
@@ -271,6 +297,9 @@ static void gpu_fail_status(struct msm *s, enum sc_gpu_fail why, const char *err
 	}
 }
 
+static bool create_flow_textures(struct msm *s);
+static void prep_flow(struct msm *s, gs_texture_t *raw, gs_texture_t *dst);
+
 static bool init_gpu(struct msm *s)
 {
 	char err[256] = {0};
@@ -327,15 +356,10 @@ static bool init_gpu(struct msm *s)
 	s->oh = (fh + s->grid - 1) / s->grid;
 	s->ow4 = (fw + 3) / 4;
 	s->oh4 = (fh + 3) / 4;
-	for (int i = 0; i < NSLOTS; i++) {
-		s->slots[i].f01 = gs_texture_create(s->ow, s->oh, GS_RG32F, 1, NULL, GS_DYNAMIC);
-		s->slots[i].f10 = gs_texture_create(s->ow, s->oh, GS_RG32F, 1, NULL, GS_DYNAMIC);
-		if (!s->slots[i].f01 || !s->slots[i].f10) {
-			set_status(s, "Could not create GPU textures.");
-			return false;
-		}
+	if (!create_flow_textures(s)) {
+		set_status(s, "Could not create GPU textures.");
+		return false;
 	}
-	s->uv = bmalloc(sizeof(float) * s->ow * s->oh * 2);
 	s->scratch = bmalloc(sizeof(float) * s->ow4 * s->oh4);
 	if (s->grid < 4) {
 		s->raw4_fwd = bmalloc((size_t)s->ow4 * 4 * s->oh4);
@@ -351,12 +375,18 @@ static bool init_gpu(struct msm *s)
 	s->wait_sum = s->wait_max = 0;
 	s->flowcpu_sum = s->flowcpu_max = 0;
 	s->flowcpu_n = 0;
+	memset(s->run_total, 0, sizeof(s->run_total));
+	memset(s->run_filled, 0, sizeof(s->run_filled));
 
 	obs_log(LOG_INFO,
 		"[%s] GPU optical flow ready: source %ux%u, flow %ux%u, motion detail %ux%u, delay %d frames, fill up "
 		"to %d repeats",
 		obs_source_get_name(s->context), s->cx, s->cy, fw, fh, s->grid, s->grid, s->delay_frames,
 		s->fill_repeats);
+	obs_log(LOG_INFO, "[%s] Flow path: %s. Vector cleanup %s, occlusion blend %s.",
+		obs_source_get_name(s->context),
+		s->gpu_direct ? "stays on the GPU" : "CPU copy (GPU sharing unavailable)", s->clean_on ? "on" : "off",
+		s->occl_on ? "on" : "off");
 	if (sc_gpu_grid_fallback(s->gpu)) {
 		obs_log(LOG_WARNING,
 			"[%s] Motion detail %dx%d is not available on this GPU or driver (needs RTX 30 series or newer); "
@@ -474,8 +504,234 @@ static void draw_gray(struct msm *s, gs_texture_t *src, gs_texture_t *dst, uint3
 	gs_viewport_pop();
 }
 
+/* Raw RG16 textures (GPU copy target, or CPU upload if CUDA can't share them) and the
+ * cleaned RG32F flow the interpolation samples. */
+static bool create_flow_textures(struct msm *s)
+{
+	void *t01[NSLOTS], *t10[NSLOTS];
+	for (int i = 0; i < NSLOTS; i++) {
+		s->slots[i].f01 = gs_texture_create(s->ow, s->oh, GS_RG32F, 1, NULL, GS_RENDER_TARGET);
+		s->slots[i].f10 = gs_texture_create(s->ow, s->oh, GS_RG32F, 1, NULL, GS_RENDER_TARGET);
+		s->slots[i].r01 = gs_texture_create(s->ow, s->oh, GS_RG16, 1, NULL, 0);
+		s->slots[i].r10 = gs_texture_create(s->ow, s->oh, GS_RG16, 1, NULL, 0);
+		if (!s->slots[i].f01 || !s->slots[i].f10 || !s->slots[i].r01 || !s->slots[i].r10)
+			return false;
+		t01[i] = gs_texture_get_obj(s->slots[i].r01);
+		t10[i] = gs_texture_get_obj(s->slots[i].r10);
+	}
+	s->gpu_direct = sc_gpu_set_flow_targets(s->gpu, t01, t10, NSLOTS);
+	if (!s->gpu_direct) {
+		obs_log(LOG_WARNING, "[%s] Keeping flow on the GPU is not available here (%s); using the CPU copy instead.",
+			obs_source_get_name(s->context), sc_gpu_error(s->gpu));
+		for (int i = 0; i < NSLOTS; i++) {
+			gs_texture_destroy(s->slots[i].r01);
+			gs_texture_destroy(s->slots[i].r10);
+			s->slots[i].r01 = gs_texture_create(s->ow, s->oh, GS_RG16, 1, NULL, GS_DYNAMIC);
+			s->slots[i].r10 = gs_texture_create(s->ow, s->oh, GS_RG16, 1, NULL, GS_DYNAMIC);
+			if (!s->slots[i].r01 || !s->slots[i].r10)
+				return false;
+		}
+	}
+	return true;
+}
+
+/* ---------------- sample frames ---------------- */
+
+struct sample_job {
+	uint8_t *img[3];
+	uint32_t w, h;
+	size_t linesize;
+	char *path[3];
+	char *info_path;
+	struct dstr info;
+};
+
+static void sample_job_run(struct sample_job *j)
+{
+	bool ok = true;
+	for (int i = 0; i < 3; i++)
+		ok = sc_png_write_rgb(j->path[i], j->img[i], j->w, j->h, j->linesize) && ok;
+	ok = os_quick_write_utf8_file(j->info_path, j->info.array, j->info.len, false) && ok;
+	if (!ok)
+		obs_log(LOG_WARNING, "could not write sample frames to %s", j->info_path);
+	for (int i = 0; i < 3; i++) {
+		bfree(j->img[i]);
+		bfree(j->path[i]);
+	}
+	bfree(j->info_path);
+	dstr_free(&j->info);
+	bfree(j);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI sample_thread(LPVOID p)
+{
+	sample_job_run(p);
+	return 0;
+}
+#endif
+
+/* next tick after staging: copy the three frames off the GPU and write them in the background */
+static void finish_sample(struct msm *s)
+{
+	s->sample_staged = false;
+	struct sample_job *j = bzalloc(sizeof(*j));
+	j->w = s->cx;
+	j->h = s->cy;
+	j->linesize = (size_t)s->cx * 4;
+	bool ok = true;
+	for (int i = 0; i < 3 && ok; i++) {
+		uint8_t *data;
+		uint32_t ls;
+		ok = gs_stagesurface_map(s->stage[i], &data, &ls);
+		if (!ok)
+			break;
+		j->img[i] = bmalloc(j->linesize * j->h);
+		for (uint32_t y = 0; y < j->h; y++)
+			memcpy(j->img[i] + y * j->linesize, data + (size_t)y * ls, j->linesize);
+		gs_stagesurface_unmap(s->stage[i]);
+	}
+	if (!ok) {
+		for (int i = 0; i < 3; i++)
+			bfree(j->img[i]);
+		bfree(j);
+		obs_log(LOG_WARNING, "[%s] could not read a sample frame back from the GPU",
+			obs_source_get_name(s->context));
+		return;
+	}
+
+	static const char *names[3] = {"1-real-before", "2-generated", "3-real-after"};
+	static const char *modes[] = {"none", "pan", "timing", "fill", "as-is"};
+	char *dir = obs_module_config_path("samples");
+	if (dir)
+		os_mkdirs(dir);
+	struct dstr name = {0};
+	for (int i = 0; i < 3; i++) {
+		dstr_printf(&name, "samples/%s_set%d_%s.png", s->sample_stamp, s->sample_set, names[i]);
+		j->path[i] = obs_module_config_path(name.array);
+	}
+	dstr_printf(&name, "samples/%s_set%d_info.txt", s->sample_stamp, s->sample_set);
+	j->info_path = obs_module_config_path(name.array);
+	dstr_free(&name);
+	dstr_printf(&j->info,
+		    "Grouwdi-OBS-FrameGen %s sample set %d\n"
+		    "generated frame position between the two real frames: %.3f\n"
+		    "rule: %s\n"
+		    "source %ux%u, flow %ux%u, motion detail %ux%u, flow path: %s\n"
+		    "vector cleanup: %s, occlusion blend: %s, optical flow quality: %d (0 fast, 1 medium, 2 slow)\n"
+		    "delay %d frames, fill up to %d repeats, smoothness setting snap %.2f, fill only: %s\n",
+		    PLUGIN_VERSION, s->sample_set, s->sample_alpha,
+		    s->sample_mode >= 0 && s->sample_mode <= 4 ? modes[s->sample_mode] : "?", s->cx, s->cy, s->fw,
+		    s->fh, s->grid, s->grid, s->gpu_direct ? "GPU" : "CPU copy", s->clean_on ? "on" : "off",
+		    s->occl_on ? "on" : "off", s->quality, s->delay_frames, s->fill_repeats, s->snap,
+		    s->fill_only ? "yes" : "no");
+
+	bool all_ok = j->path[0] && j->path[1] && j->path[2] && j->info_path;
+	if (all_ok) {
+		obs_log(LOG_INFO, "[%s] sample set %d of %d: %s", obs_source_get_name(s->context), s->sample_set,
+			SAMPLE_SETS, j->info_path);
+		set_status(s, "Sample set %d of %d saved to %s", s->sample_set, SAMPLE_SETS, dir ? dir : "");
+#ifdef _WIN32
+		HANDLE th = CreateThread(NULL, 0, sample_thread, j, 0, NULL);
+		if (th)
+			CloseHandle(th);
+		else
+			sample_job_run(j);
+#else
+		sample_job_run(j);
+#endif
+	} else {
+		for (int i = 0; i < 3; i++) {
+			bfree(j->img[i]);
+			bfree(j->path[i]);
+		}
+		bfree(j->info_path);
+		dstr_free(&j->info);
+		bfree(j);
+	}
+	bfree(dir);
+}
+
+/* called right after a generated frame is drawn: copy it and its two real frames */
+static void maybe_stage_sample(struct msm *s, gs_texture_t *t0, gs_texture_t *t1, double alpha, int mode)
+{
+	if (s->sample_request) {
+		s->sample_request = false;
+		s->sample_sets_left = SAMPLE_SETS;
+		s->sample_set = 0;
+		s->sample_last_ns = 0;
+		time_t now = time(NULL);
+		struct tm tmv;
+#ifdef _WIN32
+		localtime_s(&tmv, &now);
+#else
+		localtime_r(&now, &tmv);
+#endif
+		strftime(s->sample_stamp, sizeof(s->sample_stamp), "%Y-%m-%d_%H-%M-%S", &tmv);
+	}
+	if (s->sample_sets_left <= 0 || s->sample_staged || alpha < 0.3 || alpha > 0.7)
+		return;
+	uint64_t now_ns = os_gettime_ns();
+	if (s->sample_last_ns && now_ns - s->sample_last_ns < 1000000000ULL) /* spread sets 1 s apart */
+		return;
+	gs_texture_t *out = gs_texrender_get_texture(s->out);
+	gs_texture_t *src[3] = {t0, out, t1};
+	for (int i = 0; i < 3; i++) {
+		if (!s->stage[i])
+			s->stage[i] = gs_stagesurface_create(s->cx, s->cy, GS_RGBA);
+		if (!s->stage[i] || !src[i])
+			return;
+	}
+	for (int i = 0; i < 3; i++)
+		gs_stage_texture(s->stage[i], src[i]);
+	s->sample_staged = true;
+	s->sample_last_ns = now_ns;
+	s->sample_alpha = alpha;
+	s->sample_mode = mode;
+	s->sample_set++;
+	s->sample_sets_left--;
+}
+
+/* raw NVIDIA flow -> UV-unit flow (calibrated sign), with the optional vector median */
+static void prep_flow(struct msm *s, gs_texture_t *raw, gs_texture_t *dst)
+{
+	gs_texture_t *prev_rt = gs_get_render_target();
+	gs_zstencil_t *prev_zs = gs_get_zstencil_target();
+	gs_viewport_push();
+	gs_projection_push();
+	gs_matrix_push();
+	gs_matrix_identity();
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+	const bool prev_srgb = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(false);
+
+	gs_set_render_target(dst, NULL);
+	gs_set_viewport(0, 0, (int)s->ow, (int)s->oh);
+	gs_ortho(0.0f, (float)s->ow, 0.0f, (float)s->oh, -100.0f, 100.0f);
+
+	struct vec2 scale, texel;
+	vec2_set(&scale, (float)s->calib.sign / 32.0f / (float)s->fw, (float)s->calib.sign / 32.0f / (float)s->fh);
+	vec2_set(&texel, 1.0f / (float)s->ow, 1.0f / (float)s->oh);
+	gs_effect_set_texture(gs_effect_get_param_by_name(s->effect, "rawflow"), raw);
+	gs_effect_set_vec2(gs_effect_get_param_by_name(s->effect, "flow_scale"), &scale);
+	gs_effect_set_vec2(gs_effect_get_param_by_name(s->effect, "raw_texel"), &texel);
+	gs_effect_set_float(gs_effect_get_param_by_name(s->effect, "clean_on"), s->clean_on ? 1.0f : 0.0f);
+	while (gs_effect_loop(s->effect, "FlowPrep"))
+		gs_draw_sprite(raw, 0, s->ow, s->oh);
+
+	gs_enable_framebuffer_srgb(prev_srgb);
+	gs_blend_state_pop();
+	gs_set_render_target(prev_rt, prev_zs);
+	gs_matrix_pop();
+	gs_projection_pop();
+	gs_viewport_pop();
+}
+
 static void render_output(struct msm *s, const struct sct_decision *d, gs_texture_t *fallback)
 {
+	if (s->sample_staged)
+		finish_sample(s);
 	gs_texture_t *t0 = NULL, *t1 = NULL;
 	struct slot *sb = NULL;
 	bool interp = false;
@@ -523,6 +779,10 @@ static void render_output(struct msm *s, const struct sct_decision *d, gs_textur
 			gs_effect_set_texture(gs_effect_get_param_by_name(s->effect, "flow01"), sb->f01);
 			gs_effect_set_texture(gs_effect_get_param_by_name(s->effect, "flow10"), sb->f10);
 			gs_effect_set_float(gs_effect_get_param_by_name(s->effect, "alpha"), alpha);
+			gs_effect_set_float(gs_effect_get_param_by_name(s->effect, "occl_on"), s->occl_on ? 1.0f : 0.0f);
+			struct vec2 fpx;
+			vec2_set(&fpx, (float)s->fw, (float)s->fh);
+			gs_effect_set_vec2(gs_effect_get_param_by_name(s->effect, "flow_px"), &fpx);
 			while (gs_effect_loop(s->effect, "Interp"))
 				gs_draw_sprite(t0, 0, s->cx, s->cy);
 			s->n_interp++;
@@ -543,6 +803,8 @@ static void render_output(struct msm *s, const struct sct_decision *d, gs_textur
 		gs_enable_framebuffer_srgb(prev_srgb);
 		gs_texrender_end(s->out);
 		s->have_output = true;
+		if (interp)
+			maybe_stage_sample(s, t0, t1, alpha, (int)d->mode);
 	}
 	gs_blend_state_pop();
 }
@@ -588,6 +850,13 @@ static void log_stats(struct msm *s, uint64_t now)
 		    s->n_cuts, avg_wait, s->wait_max, avg_flowcpu, s->flowcpu_max, cal);
 	obs_log(LOG_INFO, "[%s] %s", obs_source_get_name(s->context), msg.array);
 	set_status(s, "%s", msg.array);
+	obs_log(LOG_INFO,
+		"[%s] Repeated frames by run length (1 / 2 / 3 / 4 / 5+ in a row): filled %u/%u/%u/%u/%u of "
+		"%u/%u/%u/%u/%u.",
+		obs_source_get_name(s->context), s->run_filled[1], s->run_filled[2], s->run_filled[3], s->run_filled[4],
+		s->run_filled[5], s->run_total[1], s->run_total[2], s->run_total[3], s->run_total[4], s->run_total[5]);
+	memset(s->run_total, 0, sizeof(s->run_total));
+	memset(s->run_filled, 0, sizeof(s->run_filled));
 	dstr_free(&msg);
 	s->stats_start = now;
 	s->n_ticks = s->n_new = s->n_repeat = s->n_interp = s->n_pass = 0;
@@ -669,10 +938,12 @@ static bool collect_pending(struct msm *s)
 			cut = sfm_cut_check(&s->cut, cons);
 			if (cut)
 				s->n_cuts++;
-			sfm_to_uv(r.fwd, r.flow_pitch, r.ow, r.oh, (float)s->calib.sign, s->fw, s->fh, s->uv);
-			gs_texture_set_image(sl->f01, (const uint8_t *)s->uv, s->ow * 2 * sizeof(float), false);
-			sfm_to_uv(r.bwd, r.flow_pitch, r.ow, r.oh, (float)s->calib.sign, s->fw, s->fh, s->uv);
-			gs_texture_set_image(sl->f10, (const uint8_t *)s->uv, s->ow * 2 * sizeof(float), false);
+			if (!s->gpu_direct) { /* fallback: upload the CPU copy as is (no conversion on the CPU) */
+				gs_texture_set_image(sl->r01, r.fwd, (uint32_t)r.flow_pitch, false);
+				gs_texture_set_image(sl->r10, r.bwd, (uint32_t)r.flow_pitch, false);
+			}
+			prep_flow(s, sl->r01, sl->f01);
+			prep_flow(s, sl->r10, sl->f10);
 			sl->has_flow = true;
 		}
 		double flow_ms = (double)(os_gettime_ns() - flow_t0) / 1e6;
@@ -842,7 +1113,7 @@ static void msm_render(void *data, gs_effect_t *unused)
 		draw_gray(s, cur_tex, s->gray, s->fw, s->fh);
 		draw_gray(s, cur_tex, s->thumb, SC_THUMB_W, SC_THUMB_H);
 		gs_flush();
-		if (!sc_gpu_submit(s->gpu, s->calib.sign == 0)) {
+		if (!sc_gpu_submit(s->gpu, s->calib.sign == 0, s->gpu_direct ? slot : -1)) {
 			set_status(s, "GPU error: %s", sc_gpu_error(s->gpu));
 			obs_log(LOG_ERROR, "[%s] %s", obs_source_get_name(s->context), sc_gpu_error(s->gpu));
 			free_gpu(s);
@@ -867,7 +1138,17 @@ static void msm_render(void *data, gs_effect_t *unused)
 			s->trace[s->trace_n - 1].has_d = true;
 		}
 	}
+	uint32_t interp_before = s->n_interp;
 	render_output(s, &d, cur_tex);
+	if (s->have_pushed) {
+		int run = sct_run_length(&s->eng, s->last_pushed - s->eng.lookahead, s->last_pushed);
+		if (run > 0) {
+			int b = run > 5 ? 5 : run;
+			s->run_total[b]++;
+			if (s->n_interp != interp_before)
+				s->run_filled[b]++;
+		}
+	}
 
 	s->n_ticks++;
 	uint64_t now = os_gettime_ns();
@@ -937,6 +1218,8 @@ static void msm_update(void *data, obs_data_t *settings)
 		s->delay_frames = SCT_MAX_LOOKAHEAD + 1;
 	s->quality = (int)obs_data_get_int(settings, S_QUALITY);
 	s->flow_w_setting = (int)obs_data_get_int(settings, S_FLOW_W);
+	s->clean_on = obs_data_get_bool(settings, S_CLEAN);
+	s->occl_on = obs_data_get_bool(settings, S_OCCL);
 	long long gd = obs_data_get_int(settings, S_FLOW_GRID);
 	s->grid_setting = (gd == 1 || gd == 2) ? (int)gd : 4;
 	long long g = obs_data_get_int(settings, S_GHOST);
@@ -990,6 +1273,8 @@ static void msm_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, S_QUALITY, SC_GPU_MEDIUM);
 	obs_data_set_default_int(settings, S_FLOW_W, 1280);
 	obs_data_set_default_int(settings, S_FLOW_GRID, 4);
+	obs_data_set_default_bool(settings, S_CLEAN, true);
+	obs_data_set_default_bool(settings, S_OCCL, false);
 	obs_data_set_default_int(settings, S_GHOST, 3);
 	obs_data_set_default_int(settings, S_FILL_MAX, SCT_FILL_REPEATS_DEFAULT);
 }
@@ -1001,6 +1286,18 @@ static bool msm_trace_clicked(obs_properties_t *props, obs_property_t *property,
 	struct msm *s = data;
 	s->trace_request = true;
 	set_status(s, "Diagnostic trace requested: recording starts with the next frame (60 s).");
+	return false;
+}
+
+static bool msm_samples_clicked(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	struct msm *s = data;
+	s->sample_request = true;
+	set_status(s, "Saving %d sample sets over the next few seconds (needs generated frames, so some motion "
+		      "or repeats on screen)...",
+		   SAMPLE_SETS);
 	return false;
 }
 
@@ -1061,7 +1358,14 @@ static obs_properties_t *msm_properties(void *data)
 	obs_property_list_add_int(p, obs_module_text("MotionSmoother.Detail.1"), 1);
 	obs_property_set_long_description(p, obs_module_text("MotionSmoother.Detail.Tooltip"));
 
+	p = obs_properties_add_bool(props, S_CLEAN, obs_module_text("MotionSmoother.Clean"));
+	obs_property_set_long_description(p, obs_module_text("MotionSmoother.Clean.Tooltip"));
+	p = obs_properties_add_bool(props, S_OCCL, obs_module_text("MotionSmoother.Occl"));
+	obs_property_set_long_description(p, obs_module_text("MotionSmoother.Occl.Tooltip"));
+
 	obs_properties_add_button(props, S_TRACE, obs_module_text("MotionSmoother.RecordTrace"), msm_trace_clicked);
+	p = obs_properties_add_button(props, S_SAMPLES, obs_module_text("MotionSmoother.Samples"), msm_samples_clicked);
+	obs_property_set_long_description(p, obs_module_text("MotionSmoother.Samples.Tooltip"));
 	p = obs_properties_add_button(props, S_RECALIB, obs_module_text("MotionSmoother.Recalibrate"),
 				      msm_recalib_clicked);
 	obs_property_set_long_description(p, obs_module_text("MotionSmoother.Recalibrate.Tooltip"));
