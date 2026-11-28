@@ -1,4 +1,8 @@
-# Grouwdi-OBS-FrameGen
+# Grouwdi-OBS-OptiFlowFG
+
+> Previously named **Grouwdi-OBS-FrameGen**. Version 1.0 was released under that name, so its
+> download files, install folder and the name in OBS's log still say `Grouwdi-OBS-FrameGen`.
+> The next release uses the new name, and its installer removes the old one.
 
 **Smoother 60 FPS streams from a capture card, using NVIDIA's hardware optical flow.**
 
@@ -7,7 +11,7 @@ hand the capture card a new picture in time, some of those 60 frames are the sam
 shown twice. Viewers still get 60 frames a second, but the motion pauses for an instant at
 every repeat, and that's the stutter they see.
 
-Grouwdi-OBS-FrameGen finds those repeated frames and replaces each one with a real
+Grouwdi-OBS-OptiFlowFG finds those repeated frames and replaces each one with a real
 in-between frame, built from the motion before and after it. Your stream still runs at 60
 FPS, but now every one of those frames moves.
 
