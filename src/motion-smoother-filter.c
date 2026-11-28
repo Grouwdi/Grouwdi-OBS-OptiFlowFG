@@ -83,6 +83,14 @@
 /* Repeat detection on the full flow-resolution gray image. A true repeat (card or
  * OBS) is pixel-identical, so only a handful of changed pixels is needed to call
  * a frame new: small motion like hands or a mouth changes thousands. */
+/* Motion checks as CUDA kernels (1.1g). Off: on the OBS PC they made OBS wait ~12 ms per
+ * frame for the GPU and drop to ~55 FPS, because CUDA compute work has to share the GPU's
+ * time slices with OBS's own Direct3D rendering (copies and the optical flow engine don't).
+ * The CPU checks cost ~2 ms of CPU per new frame and keep OBS at a steady 60. */
+#ifndef FG_GPU_CHECKS
+#define FG_GPU_CHECKS 0
+#endif
+
 #define DUP_MIN_DELTA 2
 #define DUP_MIN_PIXELS 8
 #define STATS_SECONDS 10
@@ -430,10 +438,14 @@ static bool init_gpu(struct msm *s)
 		set_status(s, "Could not create GPU textures.");
 		return false;
 	}
+#if FG_GPU_CHECKS
 	s->gpu_checks = sc_gpu_enable_checks(s->gpu, s->ana_k, s->owa, s->oha, DUP_MIN_DELTA);
 	if (!s->gpu_checks)
 		obs_log(LOG_WARNING, "[%s] Motion checks stay on the CPU (%s).", obs_source_get_name(s->context),
 			sc_gpu_error(s->gpu));
+#else
+	s->gpu_checks = false;
+#endif
 	s->scratch = bmalloc(sizeof(float) * s->owa * s->oha);
 	if (s->ana_k > 1) {
 		s->rawa_fwd = bmalloc((size_t)s->owa * 4 * s->oha);

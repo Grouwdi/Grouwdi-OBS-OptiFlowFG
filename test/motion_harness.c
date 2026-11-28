@@ -1092,6 +1092,22 @@ int main(void)
 		g_cfg_prefix = "";
 	}
 
+#if !defined(FG_GPU_CHECKS) || !FG_GPU_CHECKS
+	{
+		/* default build: the GPU checks are off (they slowed OBS down), everything on the CPU */
+		printf("\n[motion checks on the CPU (default)]\n");
+		g_all_log[0] = 0;
+		g_gpu_counts = g_gpu_averages = 0;
+		g_set_grid = 1;
+		struct scenario sd = {"game 43 fps -> 60, default build", 43, 60, 6, 1, -1, -1, 600};
+		run(&sd, &iw, &ow);
+		CHECK(strstr(g_all_log, "Motion checks: on the CPU") != NULL &&
+			      strstr(g_all_log, "Motion checks stay on the CPU") == NULL && g_gpu_counts == 0 &&
+			      g_gpu_averages == 0,
+		      "checks run on the CPU without a warning");
+		g_set_grid = 4;
+	}
+#else
 	{
 		/* 1.7: repeat detection and flow averaging on the GPU must decide exactly like the
 		 * CPU did: same repeats, fills, scene cuts and whole-frame blends, line for line */
@@ -1159,6 +1175,7 @@ int main(void)
 		g_cut_content = -1;
 		g_set_grid = 4;
 	}
+#endif
 
 	{
 		/* "Fill up to": 15 fps game on a 60 fps card = runs of 3 repeats */
