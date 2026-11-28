@@ -102,3 +102,4 @@ gs_stagesurface_create
 gs_stagesurface_destroy
 gs_stagesurface_map
 gs_stagesurface_unmap
+os_sleep_ms

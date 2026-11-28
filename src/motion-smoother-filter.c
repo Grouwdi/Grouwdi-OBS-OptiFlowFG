@@ -387,6 +387,8 @@ static bool init_gpu(struct msm *s)
 		obs_source_get_name(s->context),
 		s->gpu_direct ? "stays on the GPU" : "CPU copy (GPU sharing unavailable)", s->clean_on ? "on" : "off",
 		s->occl_on ? "on" : "off");
+	/* every warning goes to the log; the status line shows the first one */
+	bool warned = false;
 	if (sc_gpu_grid_fallback(s->gpu)) {
 		obs_log(LOG_WARNING,
 			"[%s] Motion detail %dx%d is not available on this GPU or driver (needs RTX 30 series or newer); "
@@ -394,24 +396,33 @@ static bool init_gpu(struct msm *s)
 			obs_source_get_name(s->context), s->grid_setting, s->grid_setting);
 		set_status(s, "Running. The selected motion detail needs an RTX 30 series or newer GPU, so 4x4 "
 			      "(Standard) is used.");
-	} else if (fw < (asked_w & ~1u)) {
+		warned = true;
+	}
+	if (fw < (asked_w & ~1u)) {
 		obs_log(LOG_INFO,
-			"[%s] Flow width lowered from %u to %u for motion detail %ux%u, to keep the work per "
+			"[%s] Flow width lowered from %u to %u for motion detail %dx%d, to keep the work per "
 			"frame safe for OBS.",
-			obs_source_get_name(s->context), asked_w, fw, s->grid, s->grid);
-		set_status(s, "Running. Flow width was lowered to %u for this motion detail (keeps OBS from dropping "
-			      "frames).", fw);
-	} else if (s->fill_repeats < s->fill_setting) {
+			obs_source_get_name(s->context), asked_w, fw, s->grid_setting, s->grid_setting);
+		if (!warned)
+			set_status(s, "Running. Flow width was lowered to %u for this motion detail (keeps OBS from "
+				      "dropping frames).",
+				   fw);
+		warned = true;
+	}
+	if (s->fill_repeats < s->fill_setting) {
 		obs_log(LOG_WARNING,
 			"[%s] 'Fill up to' is set to %d repeats, but delay %d frames only allows %d. Raise the video "
 			"delay to %d to fill %d.",
 			obs_source_get_name(s->context), s->fill_setting, s->delay_frames, s->fill_repeats,
 			s->fill_setting + 1, s->fill_setting);
-		set_status(s, "Running, but the video delay is too low for the 'Fill up to' setting: raise the "
-			      "delay (repeats + 1) or lower the setting. Filling fewer repeats until then.");
-	} else if (s->calib.sign)
+		if (!warned)
+			set_status(s, "Running, but the video delay is too low for the 'Fill up to' setting: raise the "
+				      "delay (repeats + 1) or lower the setting. Filling fewer repeats until then.");
+		warned = true;
+	}
+	if (!warned && s->calib.sign)
 		set_status(s, "Running. Using the saved flow direction calibration.");
-	else
+	else if (!warned)
 		set_status(s, "Running. Calibrating flow direction (one time only): pan the camera for a few "
 			      "seconds.");
 	obs_log(LOG_INFO, "[%s] flow direction: %s", obs_source_get_name(s->context),
@@ -537,6 +548,19 @@ static bool create_flow_textures(struct msm *s)
 
 /* ---------------- sample frames ---------------- */
 
+/* sample files being written in the background; the filter waits for them before it is
+ * destroyed, so OBS can't unload the plugin in the middle of a write */
+static volatile long g_sample_jobs;
+
+static void sample_jobs_add(long d)
+{
+#ifdef _WIN32
+	InterlockedExchangeAdd(&g_sample_jobs, d);
+#else
+	__sync_fetch_and_add(&g_sample_jobs, d);
+#endif
+}
+
 struct sample_job {
 	uint8_t *img[3];
 	uint32_t w, h;
@@ -561,6 +585,7 @@ static void sample_job_run(struct sample_job *j)
 	bfree(j->info_path);
 	dstr_free(&j->info);
 	bfree(j);
+	sample_jobs_add(-1);
 }
 
 #ifdef _WIN32
@@ -631,6 +656,7 @@ static void finish_sample(struct msm *s)
 		obs_log(LOG_INFO, "[%s] sample set %d of %d: %s", obs_source_get_name(s->context), s->sample_set,
 			SAMPLE_SETS, j->info_path);
 		set_status(s, "Sample set %d of %d saved to %s", s->sample_set, SAMPLE_SETS, dir ? dir : "");
+		sample_jobs_add(1);
 #ifdef _WIN32
 		HANDLE th = CreateThread(NULL, 0, sample_thread, j, 0, NULL);
 		if (th)
@@ -1257,6 +1283,9 @@ static void *msm_create(obs_data_t *settings, obs_source_t *context)
 static void msm_destroy(void *data)
 {
 	struct msm *s = data;
+	/* let any sample frames still being written finish (a fraction of a second; at most 5 s) */
+	for (int i = 0; i < 500 && g_sample_jobs > 0; i++)
+		os_sleep_ms(10);
 	obs_enter_graphics();
 	free_gpu(s);
 	gs_effect_destroy(s->effect);

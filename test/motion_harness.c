@@ -367,6 +367,7 @@ char *obs_module_get_config_path(obs_module_t *m, const char *f)
 }
 void obs_source_update_properties(obs_source_t *s) { (void)s; }
 int os_mkdirs(const char *p) { (void)p; return 0; }
+void os_sleep_ms(uint32_t ms) { (void)ms; }
 static char *g_written;
 static size_t g_written_len;
 bool os_quick_write_utf8_file(const char *path, const char *str, size_t len, bool marker)
