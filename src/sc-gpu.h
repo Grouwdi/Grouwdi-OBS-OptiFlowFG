@@ -50,6 +50,7 @@ struct sc_gpu_result {
 	bool has_gray;            /* gray_prev valid (only when requested in submit) */
 	const uint8_t *gray_prev; /* reference frame's gray image */
 	double wait_ms;           /* time spent waiting for the GPU in collect */
+	bool was_ready;           /* the work had already finished when collect was called */
 };
 
 /* Why sc_gpu_create failed, so the filter can tell the user in plain words. */
@@ -102,6 +103,9 @@ void sc_gpu_commit(struct sc_gpu *g, bool was_new);
 
 /* Forget the reference frame (after a reset). */
 void sc_gpu_drop_reference(struct sc_gpu *g);
+
+/* Hand each submit's work to the GPU right away (default on); see sc_gpu_submit. */
+void sc_gpu_set_flush(struct sc_gpu *g, bool on);
 
 const char *sc_gpu_error(const struct sc_gpu *g);
 

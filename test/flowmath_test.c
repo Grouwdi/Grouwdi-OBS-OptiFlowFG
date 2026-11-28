@@ -157,6 +157,11 @@ int main(void)
 		CHECK(n == 576, "24x24 px of motion (mouth/hand) is seen: %zu changed pixels", n);
 		b[0] = (uint8_t)(a[0] + 1);
 		CHECK(sfm_count_changed(a, b, w, w, h, 2) == 576, "1-level rounding change is ignored");
+		/* the early-exit version: same answer to "at least 8 changed?", exact when unlimited */
+		CHECK(sfm_count_changed_limit(a, b, w, w, h, 2, (size_t)-1) == sfm_count_changed(a, b, w, w, h, 2),
+		      "limited count without a limit equals the full count");
+		CHECK(sfm_count_changed_limit(a, b, w, w, h, 2, 8) >= 8, "limited count still reaches the limit");
+		CHECK(sfm_count_changed_limit(a, a, w, w, h, 2, 8) == 0, "limited count: identical frames are 0");
 		free(a);
 		free(b);
 	}

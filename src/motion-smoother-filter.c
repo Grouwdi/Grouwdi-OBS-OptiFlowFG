@@ -184,6 +184,11 @@ struct msm {
 	uint32_t n_pan, n_cad, n_fill, n_cuts, n_snapped;
 	uint32_t n_frame_bad; /* generated frames shown as a blend because the motion was unreliable */
 	double wait_sum, wait_max;
+	/* where each frame's time goes on OBS's render thread (dev builds log it) */
+	double submit_sum, submit_max; /* queueing the GPU work */
+	double render_sum, render_max; /* the whole filter, per frame */
+	uint32_t n_ready, n_collect;   /* how often the GPU work was already done when asked for */
+	bool flush_on;                 /* dev builds alternate this per log window to compare */
 	uint32_t run_total[6], run_filled[6]; /* repeat frames by run length 1..4, 5+ (index 5) */
 	double flowcpu_sum, flowcpu_max; /* ms of CPU work on each frame's results (motion checks) */
 	uint32_t flowcpu_n;
@@ -462,6 +467,9 @@ static bool init_gpu(struct msm *s)
 	s->wait_sum = s->wait_max = 0;
 	s->flowcpu_sum = s->flowcpu_max = 0;
 	s->flowcpu_n = 0;
+	s->submit_sum = s->submit_max = s->render_sum = s->render_max = 0;
+	s->n_ready = s->n_collect = 0;
+	s->flush_on = true;
 	memset(s->run_total, 0, sizeof(s->run_total));
 	memset(s->run_filled, 0, sizeof(s->run_filled));
 
@@ -1028,6 +1036,21 @@ static void log_stats(struct msm *s, uint64_t now)
 	memset(s->run_total, 0, sizeof(s->run_total));
 	memset(s->run_filled, 0, sizeof(s->run_filled));
 	dstr_free(&msg);
+#ifdef FG_DEV_TOOLS
+	/* development builds: where the render thread's time went, and an A/B of handing the GPU
+	 * its work right away (every other window runs without it) */
+	obs_log(LOG_INFO,
+		"[%s] Timing (%s): whole filter avg %.2f ms, max %.2f ms. Queueing GPU work avg %.2f ms, max %.2f ms. "
+		"GPU work already done when needed: %u of %u frames.",
+		obs_source_get_name(s->context), s->flush_on ? "early start on" : "early start off",
+		s->n_ticks ? s->render_sum / (double)s->n_ticks : 0.0, s->render_max,
+		s->n_ticks ? s->submit_sum / (double)s->n_ticks : 0.0, s->submit_max, s->n_ready, s->n_collect);
+	s->flush_on = !s->flush_on;
+	if (s->gpu)
+		sc_gpu_set_flush(s->gpu, s->flush_on);
+#endif
+	s->submit_sum = s->submit_max = s->render_sum = s->render_max = 0;
+	s->n_ready = s->n_collect = 0;
 	s->stats_start = now;
 	s->n_ticks = s->n_new = s->n_repeat = s->n_interp = s->n_pass = 0;
 	s->n_pan = s->n_cad = s->n_fill = s->n_cuts = s->n_snapped = 0;
@@ -1049,6 +1072,9 @@ static bool collect_pending(struct msm *s)
 	s->wait_sum += r.wait_ms;
 	if (r.wait_ms > s->wait_max)
 		s->wait_max = r.wait_ms;
+	s->n_collect++;
+	if (r.was_ready)
+		s->n_ready++;
 
 	uint64_t cpu_t0 = os_gettime_ns();
 	/* repeat detection: the GPU counts the changed pixels when it can (gpu_checks) */
@@ -1057,7 +1083,9 @@ static bool collect_pending(struct msm *s)
 		if (r.has_changed)
 			changed = r.changed;
 		else if (r.gray_cur && !s->gpu_checks)
-			changed = sfm_count_changed(r.gray_cur, s->prev_gray, s->fw, s->fw, s->fh, DUP_MIN_DELTA);
+			/* the exact count is only needed for the diagnostic trace */
+			changed = sfm_count_changed_limit(r.gray_cur, s->prev_gray, s->fw, s->fw, s->fh, DUP_MIN_DELTA,
+							  s->tracing ? (size_t)-1 : DUP_MIN_PIXELS);
 	}
 	s->last_changed = (uint32_t)changed;
 	bool is_new = changed >= DUP_MIN_PIXELS;
@@ -1268,6 +1296,7 @@ static void msm_render(void *data, gs_effect_t *unused)
 		return;
 	}
 	s->processed = true;
+	const uint64_t render_t0 = os_gettime_ns();
 
 	if (!s->ready) {
 		if (!init_gpu(s)) {
@@ -1326,7 +1355,13 @@ static void msm_render(void *data, gs_effect_t *unused)
 		draw_gray(s, cur_tex, s->gray, s->fw, s->fh);
 		draw_gray(s, cur_tex, s->thumb, SC_THUMB_W, SC_THUMB_H);
 		gs_flush();
-		if (!sc_gpu_submit(s->gpu, s->calib.sign == 0, s->gpu_direct ? slot : -1)) {
+		const uint64_t submit_t0 = os_gettime_ns();
+		const bool submitted = sc_gpu_submit(s->gpu, s->calib.sign == 0, s->gpu_direct ? slot : -1);
+		const double submit_ms = (double)(os_gettime_ns() - submit_t0) / 1e6;
+		s->submit_sum += submit_ms;
+		if (submit_ms > s->submit_max)
+			s->submit_max = submit_ms;
+		if (!submitted) {
 			set_status(s, "GPU error: %s", sc_gpu_error(s->gpu));
 			obs_log(LOG_ERROR, "[%s] %s", obs_source_get_name(s->context), sc_gpu_error(s->gpu));
 			free_gpu(s);
@@ -1365,6 +1400,10 @@ static void msm_render(void *data, gs_effect_t *unused)
 
 	s->n_ticks++;
 	uint64_t now = os_gettime_ns();
+	const double render_ms = (double)(now - render_t0) / 1e6;
+	s->render_sum += render_ms;
+	if (render_ms > s->render_max)
+		s->render_max = render_ms;
 	if (now - s->stats_start >= (uint64_t)STATS_SECONDS * 1000000000ULL)
 		log_stats(s, now);
 

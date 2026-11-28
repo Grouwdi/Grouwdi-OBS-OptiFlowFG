@@ -11,6 +11,10 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define SFM_SSE2 1
+#endif
 
 static inline int16_t rd16(const uint8_t *p)
 {
@@ -49,15 +53,47 @@ void sfm_downsample_raw(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t 
 		for (uint32_t xa = 0; xa < owa; xa++) {
 			const uint32_t x0 = xa * k, x1 = x0 + k < ow ? x0 + k : ow;
 			long sx = 0, sy = 0;
-			for (uint32_t y = y0; y < y1; y++) {
-				const uint8_t *p = raw + (size_t)y * pitch + (size_t)x0 * 4;
-				for (uint32_t x = x0; x < x1; x++, p += 4) {
-					sx += rd16(p);
-					sy += rd16(p + 2);
+#ifdef SFM_SSE2
+			/* full cells with k a multiple of 4 (1x1 motion detail): four vectors per
+			 * load, same sums as the plain loop */
+			if ((k & 3) == 0 && x1 - x0 == k && y1 - y0 == k) {
+				__m128i acc = _mm_setzero_si128();
+				for (uint32_t y = y0; y < y1; y++) {
+					const uint8_t *p = raw + (size_t)y * pitch + (size_t)x0 * 4;
+					for (uint32_t c = 0; c < k; c += 4, p += 16) {
+						const __m128i v = _mm_loadu_si128((const __m128i *)p);
+						acc = _mm_add_epi32(acc, _mm_srai_epi32(_mm_unpacklo_epi16(v, v), 16));
+						acc = _mm_add_epi32(acc, _mm_srai_epi32(_mm_unpackhi_epi16(v, v), 16));
+					}
 				}
-			}
+				/* acc = (x, y, x, y) partial sums */
+				acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, _MM_SHUFFLE(1, 0, 3, 2)));
+				sx = _mm_cvtsi128_si32(acc);
+				sy = _mm_cvtsi128_si32(_mm_shuffle_epi32(acc, _MM_SHUFFLE(1, 1, 1, 1)));
+			} else
+#endif
+				for (uint32_t y = y0; y < y1; y++) {
+					const uint8_t *p = raw + (size_t)y * pitch + (size_t)x0 * 4;
+					for (uint32_t x = x0; x < x1; x++, p += 4) {
+						sx += rd16(p);
+						sy += rd16(p + 2);
+					}
+				}
 			const long n = (long)(y1 - y0) * (long)(x1 - x0);
-			int16_t vx = n ? mean_round(sx, n) : 0, vy = n ? mean_round(sy, n) : 0;
+			int16_t vx, vy;
+			if (n > 0 && (n & (n - 1)) == 0) {
+				/* cell size is a power of two (the usual case): the same rounding as
+				 * mean_round with a shift instead of a slow division */
+				int sh = 0;
+				while ((1L << sh) < n)
+					sh++;
+				const long h2 = n / 2;
+				vx = (int16_t)(sx >= 0 ? (sx + h2) >> sh : -((-sx + h2) >> sh));
+				vy = (int16_t)(sy >= 0 ? (sy + h2) >> sh : -((-sy + h2) >> sh));
+			} else {
+				vx = n ? mean_round(sx, n) : 0;
+				vy = n ? mean_round(sy, n) : 0;
+			}
 			memcpy(o + (size_t)xa * 4, &vx, 2);
 			memcpy(o + (size_t)xa * 4 + 2, &vy, 2);
 		}
@@ -201,6 +237,23 @@ int sfm_sign_vote(const uint8_t *prev, const uint8_t *cur, size_t pitch, uint32_
 	if (minus < 0.8 * plus)
 		return -1;
 	return 0;
+}
+
+size_t sfm_count_changed_limit(const uint8_t *a, const uint8_t *b, size_t pitch, uint32_t w, uint32_t h,
+			       int min_delta, size_t limit)
+{
+	size_t n = 0;
+	for (uint32_t y = 0; y < h && n < limit; y++) {
+		const uint8_t *ra = a + (size_t)y * pitch, *rb = b + (size_t)y * pitch;
+		if (memcmp(ra, rb, w) == 0) /* repeated frames are mostly identical rows */
+			continue;
+		for (uint32_t x = 0; x < w; x++) {
+			int d = (int)ra[x] - (int)rb[x];
+			if (d >= min_delta || -d >= min_delta)
+				n++;
+		}
+	}
+	return n;
 }
 
 size_t sfm_count_changed(const uint8_t *a, const uint8_t *b, size_t pitch, uint32_t w, uint32_t h, int min_delta)

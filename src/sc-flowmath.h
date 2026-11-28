@@ -70,6 +70,10 @@ int sfm_sign_vote(const uint8_t *prev, const uint8_t *cur, size_t pitch, uint32_
 
 /* Number of pixels that differ by at least min_delta between two 8-bit images. */
 size_t sfm_count_changed(const uint8_t *a, const uint8_t *b, size_t pitch, uint32_t w, uint32_t h, int min_delta);
+/* Same count, but stops at the end of the row where it reaches limit: enough to tell a new
+ * frame from a repeat without reading a whole new frame. */
+size_t sfm_count_changed_limit(const uint8_t *a, const uint8_t *b, size_t pitch, uint32_t w, uint32_t h,
+			       int min_delta, size_t limit);
 
 /* Mean absolute difference of two 8-bit images (with row pitch). */
 double sfm_mean_absdiff(const uint8_t *a, const uint8_t *b, size_t pitch, uint32_t w, uint32_t h);

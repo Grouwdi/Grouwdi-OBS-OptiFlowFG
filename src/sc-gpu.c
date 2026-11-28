@@ -97,6 +97,7 @@ struct cuda_kfns {
 	tcuMemcpyDtoHAsync_v2 *cuMemcpyDtoHAsync;
 };
 
+
 #define CUDA_KSYM(field, name) {offsetof(struct cuda_kfns, field), name}
 static const struct {
 	size_t offset;
@@ -131,6 +132,10 @@ struct sc_gpu {
 	NvOFGPUBufferHandle in[2];            /* two input slots, CUarray */
 	NvOFGPUBufferHandle out_fwd, out_bwd; /* CUdeviceptr */
 	NV_OF_CUDA_BUFFER_STRIDE_INFO out_stride;
+
+	tcuStreamQuery *cuStreamQuery; /* optional */
+	bool flush;                    /* hand each frame's work to the GPU right after queueing it */
+	bool sub_ready;                /* the last submit's work had finished when collect was called */
 
 	uint32_t fw, fh, ow, oh;
 	uint32_t grid;       /* flow vector grid in pixels (1, 2 or 4) as used */
@@ -237,6 +242,9 @@ static bool load_libs(struct sc_gpu *g)
 		}
 		memcpy((uint8_t *)&g->cu + cuda_syms[i].offset, &p, sizeof(p));
 	}
+
+	g->cuStreamQuery = (tcuStreamQuery *)(void *)GetProcAddress(g->cuda_dll, "cuStreamQuery");
+	g->flush = true;
 
 	g->nvof_dll = LoadLibraryW(L"nvofapi64.dll");
 	if (!g->nvof_dll) {
@@ -909,6 +917,11 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 				goto done;
 		}
 	}
+	/* On Windows the CUDA driver collects queued work in a batch and may hold it back until
+	 * the next call that waits for it. A stream query hands the batch to the GPU now, so the
+	 * work runs while OBS finishes this frame instead of when the next frame asks for it. */
+	if (g->flush && g->cuStreamQuery)
+		g->cuStreamQuery(g->stream);
 	g->submitted = true;
 	ok = true;
 done:
@@ -929,6 +942,7 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 	QueryPerformanceCounter(&t0);
 	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
 		return false;
+	g->sub_ready = g->cuStreamQuery && g->cuStreamQuery(g->stream) == CUDA_SUCCESS;
 	bool ok = cu_ok(g, g->cu.cuStreamSynchronize(g->stream), "synchronize");
 	g->cu.cuCtxPopCurrent(&dummy);
 	QueryPerformanceCounter(&t1);
@@ -937,6 +951,7 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 		return false;
 
 	r->wait_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+	r->was_ready = g->sub_ready;
 	r->thumb = g->h_thumb;
 	r->has_flow = g->sub_flow;
 	r->fwd = g->sub_flow && g->sub_full_flow ? g->h_fwd : NULL;
@@ -971,6 +986,11 @@ void sc_gpu_drop_reference(struct sc_gpu *g)
 {
 	g->ref = -1;
 	g->cur = 0;
+}
+
+void sc_gpu_set_flush(struct sc_gpu *g, bool on)
+{
+	g->flush = on;
 }
 
 const char *sc_gpu_error(const struct sc_gpu *g)
