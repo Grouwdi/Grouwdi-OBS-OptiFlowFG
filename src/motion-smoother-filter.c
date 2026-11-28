@@ -237,8 +237,10 @@ static void set_status(struct msm *s, const char *fmt, ...)
 	dstr_vprintf(&s->status, fmt, ap);
 	pthread_mutex_unlock(&s->status_mutex);
 	va_end(ap);
-	/* refresh the filter's settings window if it is open, so the status is live */
-	obs_source_update_properties(s->context);
+	/* The settings window is not refreshed from here: a refresh rebuilds the whole panel,
+	 * which happened every 10 seconds with the statistics line and got in the way of using
+	 * it. The status shows the latest text whenever the window is opened or a setting or
+	 * button is used; the log has every line. */
 }
 
 /* ---------------- resources (graphics thread) ---------------- */
