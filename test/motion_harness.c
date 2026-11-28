@@ -790,7 +790,13 @@ int main(void)
 		g_set_ghost = 3;
 		g_set_delay = 3;
 		struct scenario sf = {"game 50 fps -> 60, fill missing frames only, delay 3", 50, 60, 30, 1, -1, -1, 600};
+		g_prep_draws = 0;
 		run(&sf, &iw, &ow);
+		/* flow is only prepared for frames that get built from it: 2 passes per filled repeat
+		 * at most, not 2 per new frame (~1500 new frames in 30 s) */
+		CHECK(g_prep_draws <= 2 * g_interp_draws + 4,
+		      "flow prepared only when a frame is generated (%d prep passes, %d generated)", g_prep_draws,
+		      g_interp_draws);
 		int repeats = 0, frozen = 0;
 		for (int i = 1; i < g_nshown; i++) {
 			if (g_truth_at[i] == g_truth_at[i - 1])

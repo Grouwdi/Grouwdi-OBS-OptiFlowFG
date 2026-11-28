@@ -31,13 +31,13 @@ void sfm_to_uv(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t oh, float
 	       float *out);
 
 /*
- * Average a finer raw flow grid (one vector per step x step pixels, step = 1 or 2)
- * into the 4x4-pixel grid the analysis functions below expect: each 4x4 cell gets
- * the mean of the finer vectors inside it. out is ow4 x oh4 vectors, pitch ow4 * 4
- * bytes, where ow4 = (ow * step + 3) / 4 and oh4 likewise.
+ * Average a raw flow grid into a coarser one for the motion analysis below: each
+ * output vector is the mean (rounded half away from zero) of the k x k input vectors
+ * it covers (fewer at the right/bottom edge). out is owa x oha vectors, pitch owa * 4
+ * bytes, where owa = (ow + k - 1) / k and oha likewise.
  */
-void sfm_downsample_raw(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t oh, uint32_t step, uint8_t *out,
-			uint32_t ow4, uint32_t oh4);
+void sfm_downsample_raw(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t oh, uint32_t k, uint8_t *out,
+			uint32_t owa, uint32_t oha);
 
 /*
  * Flow width to use: the asked width, no wider than the source, and narrow enough that
@@ -75,10 +75,11 @@ double sfm_mean_absdiff(const uint8_t *a, const uint8_t *b, size_t pitch, uint32
  * Fraction of the center region where forward and backward flow agree:
  * f01(p) + f10(p + f01(p)) ~ 0 within tol_px. Any real motion (pans, depth,
  * moving objects) stays consistent; across a scene cut it collapses.
- * fwd/bwd are raw NVIDIA grids (4x4 grid), multiplied by sign.
+ * fwd/bwd are raw NVIDIA-format grids, one vector per cell_px x cell_px pixels,
+ * multiplied by sign.
  */
 double sfm_fb_consistency(const uint8_t *fwd, const uint8_t *bwd, size_t pitch, uint32_t ow, uint32_t oh, float sign,
-			  double tol_px);
+			  double tol_px, double cell_px);
 
 #define SFM_CUT_CONSISTENCY 0.25 /* scene cut below this ... */
 #define SFM_CUT_NORMAL_MIN 0.5   /* ... while normally at least this agree */

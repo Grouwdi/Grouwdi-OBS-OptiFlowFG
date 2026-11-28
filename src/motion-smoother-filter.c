@@ -76,6 +76,7 @@ struct slot {
 	int64_t id;              /* tick it first appeared */
 	bool used;
 	bool has_flow;
+	bool prep_pending; /* raw flow is in r01/r10; prepare it only if a frame is built from it */
 };
 
 /* one row of a diagnostic trace: what the engine was given, and what it decided */
@@ -117,10 +118,14 @@ struct msm {
 	uint32_t cx, cy, fw, fh, ow, oh;
 	uint32_t grid;     /* pixels per flow vector in use */
 	bool gpu_direct;   /* flow goes straight from NVIDIA's engine into the textures */
-	uint32_t ow4, oh4; /* the same flow as a 4x4-pixel grid, for motion analysis */
-	uint8_t *raw4_fwd, *raw4_bwd; /* finer grids averaged to 4x4 (only when grid < 4) */
+	uint32_t ana_k;    /* flow vectors per motion-analysis cell, per axis (1 = use as is) */
+	uint32_t owa, oha; /* motion-analysis grid: about 320 cells wide at any flow setting */
+	uint8_t *rawa_fwd, *rawa_bwd; /* flow averaged to the analysis grid (only when ana_k > 1) */
 	struct sc_gpu *gpu;
 	gs_effect_t *effect;
+	struct {
+		gs_eparam_t *alpha, *clean_on, *flow01, *flow10, *flow_px, *flow_scale, *image, *image0, *image1, *occl_on, *raw_texel, *rawflow, *src_texel;
+	} p; /* shader parameters, looked up once */
 	gs_texture_t *gray, *thumb;
 	gs_texrender_t *out;
 	struct slot slots[NSLOTS];
@@ -201,14 +206,14 @@ static void free_gpu(struct msm *s)
 	}
 	bfree(s->scratch);
 	bfree(s->prev_gray);
-	bfree(s->raw4_fwd);
-	bfree(s->raw4_bwd);
+	bfree(s->rawa_fwd);
+	bfree(s->rawa_bwd);
 	for (int i = 0; i < 3; i++) {
 		gs_stagesurface_destroy(s->stage[i]);
 		s->stage[i] = NULL;
 	}
 	s->sample_staged = false;
-	s->raw4_fwd = s->raw4_bwd = NULL;
+	s->rawa_fwd = s->rawa_bwd = NULL;
 	s->scratch = NULL;
 	s->prev_gray = NULL;
 	s->ready = false;
@@ -226,6 +231,7 @@ static void reset_pipeline(struct msm *s)
 	for (int i = 0; i < NSLOTS; i++) {
 		s->slots[i].used = false;
 		s->slots[i].has_flow = false;
+		s->slots[i].prep_pending = false;
 	}
 	s->have_prev_gray = false;
 	s->have_output = false;
@@ -354,16 +360,21 @@ static bool init_gpu(struct msm *s)
 	s->grid = sc_gpu_grid(s->gpu);
 	s->ow = (fw + s->grid - 1) / s->grid;
 	s->oh = (fh + s->grid - 1) / s->grid;
-	s->ow4 = (fw + 3) / 4;
-	s->oh4 = (fh + 3) / 4;
+	/* motion analysis (pans, scene cuts, calibration) is tuned for 4x4-pixel cells at 1280
+	 * wide (320 cells). Keep it near that size at any width and motion detail, so its cost
+	 * stays flat; at the default (1280, 4x4) the flow is used as is. */
+	uint32_t cell_px = 4 * ((fw + 640) / 1280 > 1 ? (fw + 640) / 1280 : 1);
+	s->ana_k = cell_px / s->grid;
+	s->owa = (s->ow + s->ana_k - 1) / s->ana_k;
+	s->oha = (s->oh + s->ana_k - 1) / s->ana_k;
 	if (!create_flow_textures(s)) {
 		set_status(s, "Could not create GPU textures.");
 		return false;
 	}
-	s->scratch = bmalloc(sizeof(float) * s->ow4 * s->oh4);
-	if (s->grid < 4) {
-		s->raw4_fwd = bmalloc((size_t)s->ow4 * 4 * s->oh4);
-		s->raw4_bwd = bmalloc((size_t)s->ow4 * 4 * s->oh4);
+	s->scratch = bmalloc(sizeof(float) * s->owa * s->oha);
+	if (s->ana_k > 1) {
+		s->rawa_fwd = bmalloc((size_t)s->owa * 4 * s->oha);
+		s->rawa_bwd = bmalloc((size_t)s->owa * 4 * s->oha);
 	}
 
 	memset(&s->calib, 0, sizeof(s->calib));
@@ -502,8 +513,8 @@ static void draw_gray(struct msm *s, gs_texture_t *src, gs_texture_t *dst, uint3
 
 	struct vec2 texel;
 	vec2_set(&texel, 1.0f / (float)s->cx, 1.0f / (float)s->cy);
-	gs_effect_set_texture(gs_effect_get_param_by_name(s->effect, "image"), src);
-	gs_effect_set_vec2(gs_effect_get_param_by_name(s->effect, "src_texel"), &texel);
+	gs_effect_set_texture(s->p.image, src);
+	gs_effect_set_vec2(s->p.src_texel, &texel);
 	while (gs_effect_loop(s->effect, "Gray"))
 		gs_draw_sprite(src, 0, s->cx, s->cy);
 
@@ -739,10 +750,10 @@ static void prep_flow(struct msm *s, gs_texture_t *raw, gs_texture_t *dst)
 	struct vec2 scale, texel;
 	vec2_set(&scale, (float)s->calib.sign / 32.0f / (float)s->fw, (float)s->calib.sign / 32.0f / (float)s->fh);
 	vec2_set(&texel, 1.0f / (float)s->ow, 1.0f / (float)s->oh);
-	gs_effect_set_texture(gs_effect_get_param_by_name(s->effect, "rawflow"), raw);
-	gs_effect_set_vec2(gs_effect_get_param_by_name(s->effect, "flow_scale"), &scale);
-	gs_effect_set_vec2(gs_effect_get_param_by_name(s->effect, "raw_texel"), &texel);
-	gs_effect_set_float(gs_effect_get_param_by_name(s->effect, "clean_on"), s->clean_on ? 1.0f : 0.0f);
+	gs_effect_set_texture(s->p.rawflow, raw);
+	gs_effect_set_vec2(s->p.flow_scale, &scale);
+	gs_effect_set_vec2(s->p.raw_texel, &texel);
+	gs_effect_set_float(s->p.clean_on, s->clean_on ? 1.0f : 0.0f);
 	while (gs_effect_loop(s->effect, "FlowPrep"))
 		gs_draw_sprite(raw, 0, s->ow, s->oh);
 
@@ -778,6 +789,11 @@ static void render_output(struct msm *s, const struct sct_decision *d, gs_textur
 			interp = s->calib.sign != 0 && sb->has_flow;
 			if (!interp) /* no flow yet: show the nearer frame */
 				t0 = alpha < 0.5f ? t0 : t1;
+			else if (sb->prep_pending) {
+				prep_flow(s, sb->r01, sb->f01);
+				prep_flow(s, sb->r10, sb->f10);
+				sb->prep_pending = false;
+			}
 		}
 	} else if (d->kind == SCT_PASS) {
 		int a = find_slot(s, d->a);
@@ -800,15 +816,15 @@ static void render_output(struct msm *s, const struct sct_decision *d, gs_textur
 		const bool prev_srgb = gs_framebuffer_srgb_enabled();
 		gs_enable_framebuffer_srgb(true);
 		if (interp) {
-			gs_effect_set_texture_srgb(gs_effect_get_param_by_name(s->effect, "image0"), t0);
-			gs_effect_set_texture_srgb(gs_effect_get_param_by_name(s->effect, "image1"), t1);
-			gs_effect_set_texture(gs_effect_get_param_by_name(s->effect, "flow01"), sb->f01);
-			gs_effect_set_texture(gs_effect_get_param_by_name(s->effect, "flow10"), sb->f10);
-			gs_effect_set_float(gs_effect_get_param_by_name(s->effect, "alpha"), alpha);
-			gs_effect_set_float(gs_effect_get_param_by_name(s->effect, "occl_on"), s->occl_on ? 1.0f : 0.0f);
+			gs_effect_set_texture_srgb(s->p.image0, t0);
+			gs_effect_set_texture_srgb(s->p.image1, t1);
+			gs_effect_set_texture(s->p.flow01, sb->f01);
+			gs_effect_set_texture(s->p.flow10, sb->f10);
+			gs_effect_set_float(s->p.alpha, alpha);
+			gs_effect_set_float(s->p.occl_on, s->occl_on ? 1.0f : 0.0f);
 			struct vec2 fpx;
 			vec2_set(&fpx, (float)s->fw, (float)s->fh);
-			gs_effect_set_vec2(gs_effect_get_param_by_name(s->effect, "flow_px"), &fpx);
+			gs_effect_set_vec2(s->p.flow_px, &fpx);
 			while (gs_effect_loop(s->effect, "Interp"))
 				gs_draw_sprite(t0, 0, s->cx, s->cy);
 			s->n_interp++;
@@ -917,22 +933,23 @@ static bool collect_pending(struct msm *s)
 	bool conf = true, cut = false;
 	struct slot *sl = &s->slots[s->pending_slot];
 	sl->has_flow = false;
+	sl->prep_pending = false;
 
 	if (is_new && r.has_flow) {
 		uint64_t flow_t0 = os_gettime_ns();
-		/* motion analysis always works on a 4x4-pixel grid (its thresholds are tuned for it);
-		 * a finer grid is averaged down for it and used at full detail only for the frames */
+		/* motion analysis runs on its own fixed-size grid (see init_gpu); the full-detail
+		 * flow is only used for building the frames */
 		const uint8_t *a_fwd = r.fwd, *a_bwd = r.bwd;
 		size_t a_pitch = r.flow_pitch;
 		uint32_t a_ow = r.ow, a_oh = r.oh;
-		if (s->grid < 4) {
-			sfm_downsample_raw(r.fwd, r.flow_pitch, r.ow, r.oh, s->grid, s->raw4_fwd, s->ow4, s->oh4);
-			sfm_downsample_raw(r.bwd, r.flow_pitch, r.ow, r.oh, s->grid, s->raw4_bwd, s->ow4, s->oh4);
-			a_fwd = s->raw4_fwd;
-			a_bwd = s->raw4_bwd;
-			a_pitch = (size_t)s->ow4 * 4;
-			a_ow = s->ow4;
-			a_oh = s->oh4;
+		if (s->ana_k > 1) {
+			sfm_downsample_raw(r.fwd, r.flow_pitch, r.ow, r.oh, s->ana_k, s->rawa_fwd, s->owa, s->oha);
+			sfm_downsample_raw(r.bwd, r.flow_pitch, r.ow, r.oh, s->ana_k, s->rawa_bwd, s->owa, s->oha);
+			a_fwd = s->rawa_fwd;
+			a_bwd = s->rawa_bwd;
+			a_pitch = (size_t)s->owa * 4;
+			a_ow = s->owa;
+			a_oh = s->oha;
 		}
 		float sign = s->calib.sign ? (float)s->calib.sign : 1.0f;
 		double tol = 1.0 * (double)s->fw / SFM_ENGINE_WIDTH;
@@ -960,7 +977,8 @@ static bool collect_pending(struct msm *s)
 		}
 		if (s->calib.sign) {
 			double cons =
-				sfm_fb_consistency(a_fwd, a_bwd, a_pitch, a_ow, a_oh, (float)s->calib.sign, tol);
+				sfm_fb_consistency(a_fwd, a_bwd, a_pitch, a_ow, a_oh, (float)s->calib.sign, tol,
+						   (double)(s->grid * s->ana_k));
 			cut = sfm_cut_check(&s->cut, cons);
 			if (cut)
 				s->n_cuts++;
@@ -968,8 +986,7 @@ static bool collect_pending(struct msm *s)
 				gs_texture_set_image(sl->r01, r.fwd, (uint32_t)r.flow_pitch, false);
 				gs_texture_set_image(sl->r10, r.bwd, (uint32_t)r.flow_pitch, false);
 			}
-			prep_flow(s, sl->r01, sl->f01);
-			prep_flow(s, sl->r10, sl->f10);
+			sl->prep_pending = true; /* most frames are never interpolated from (Fill only) */
 			sl->has_flow = true;
 		}
 		double flow_ms = (double)(os_gettime_ns() - flow_t0) / 1e6;
@@ -1274,6 +1291,21 @@ static void *msm_create(obs_data_t *settings, obs_source_t *context)
 	obs_leave_graphics();
 	if (!s->effect)
 		obs_log(LOG_ERROR, "could not load %s", path ? path : "motion-smoother.effect");
+	else {
+		s->p.alpha = gs_effect_get_param_by_name(s->effect, "alpha");
+		s->p.clean_on = gs_effect_get_param_by_name(s->effect, "clean_on");
+		s->p.flow01 = gs_effect_get_param_by_name(s->effect, "flow01");
+		s->p.flow10 = gs_effect_get_param_by_name(s->effect, "flow10");
+		s->p.flow_px = gs_effect_get_param_by_name(s->effect, "flow_px");
+		s->p.flow_scale = gs_effect_get_param_by_name(s->effect, "flow_scale");
+		s->p.image = gs_effect_get_param_by_name(s->effect, "image");
+		s->p.image0 = gs_effect_get_param_by_name(s->effect, "image0");
+		s->p.image1 = gs_effect_get_param_by_name(s->effect, "image1");
+		s->p.occl_on = gs_effect_get_param_by_name(s->effect, "occl_on");
+		s->p.raw_texel = gs_effect_get_param_by_name(s->effect, "raw_texel");
+		s->p.rawflow = gs_effect_get_param_by_name(s->effect, "rawflow");
+		s->p.src_texel = gs_effect_get_param_by_name(s->effect, "src_texel");
+	}
 	bfree(path);
 
 	msm_update(s, settings);

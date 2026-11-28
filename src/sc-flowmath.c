@@ -34,35 +34,32 @@ void sfm_to_uv(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t oh, float
 	}
 }
 
-void sfm_downsample_raw(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t oh, uint32_t step, uint8_t *out,
-			uint32_t ow4, uint32_t oh4)
+static inline int16_t mean_round(long sum, long n)
 {
-	const uint32_t k = 4 / step; /* fine vectors per 4x4 cell, per axis */
-	for (uint32_t y4 = 0; y4 < oh4; y4++) {
-		for (uint32_t x4 = 0; x4 < ow4; x4++) {
-			long sx = 0, sy = 0, n = 0;
-			for (uint32_t dy = 0; dy < k; dy++) {
-				uint32_t y = y4 * k + dy;
-				if (y >= oh)
-					break;
-				const uint8_t *row = raw + (size_t)y * pitch;
-				for (uint32_t dx = 0; dx < k; dx++) {
-					uint32_t x = x4 * k + dx;
-					if (x >= ow)
-						break;
-					sx += rd16(row + (size_t)x * 4);
-					sy += rd16(row + (size_t)x * 4 + 2);
-					n++;
+	/* same as lround(sum / n): halves away from zero */
+	return (int16_t)(sum >= 0 ? (sum + n / 2) / n : -((-sum + n / 2) / n));
+}
+
+void sfm_downsample_raw(const uint8_t *raw, size_t pitch, uint32_t ow, uint32_t oh, uint32_t k, uint8_t *out,
+			uint32_t owa, uint32_t oha)
+{
+	for (uint32_t ya = 0; ya < oha; ya++) {
+		const uint32_t y0 = ya * k, y1 = y0 + k < oh ? y0 + k : oh;
+		uint8_t *o = out + (size_t)ya * owa * 4;
+		for (uint32_t xa = 0; xa < owa; xa++) {
+			const uint32_t x0 = xa * k, x1 = x0 + k < ow ? x0 + k : ow;
+			long sx = 0, sy = 0;
+			for (uint32_t y = y0; y < y1; y++) {
+				const uint8_t *p = raw + (size_t)y * pitch + (size_t)x0 * 4;
+				for (uint32_t x = x0; x < x1; x++, p += 4) {
+					sx += rd16(p);
+					sy += rd16(p + 2);
 				}
 			}
-			int16_t vx = 0, vy = 0;
-			if (n) {
-				vx = (int16_t)lround((double)sx / (double)n);
-				vy = (int16_t)lround((double)sy / (double)n);
-			}
-			uint8_t *o = out + ((size_t)y4 * ow4 + x4) * 4;
-			memcpy(o, &vx, 2);
-			memcpy(o + 2, &vy, 2);
+			const long n = (long)(y1 - y0) * (long)(x1 - x0);
+			int16_t vx = n ? mean_round(sx, n) : 0, vy = n ? mean_round(sy, n) : 0;
+			memcpy(o + (size_t)xa * 4, &vx, 2);
+			memcpy(o + (size_t)xa * 4 + 2, &vy, 2);
 		}
 	}
 }
@@ -238,7 +235,7 @@ void sfm_calib_add(struct sfm_calib *c, int vote)
 }
 
 double sfm_fb_consistency(const uint8_t *fwd, const uint8_t *bwd, size_t pitch, uint32_t ow, uint32_t oh, float sign,
-			  double tol_px)
+			  double tol_px, double cell_px)
 {
 	uint32_t x0, x1, y0, y1;
 	size_t n = 0, ok = 0;
@@ -248,8 +245,7 @@ double sfm_fb_consistency(const uint8_t *fwd, const uint8_t *bwd, size_t pitch, 
 		for (uint32_t x = x0; x < x1; x++) {
 			const uint8_t *p = fwd + (size_t)y * pitch + (size_t)x * 4;
 			double fx = rd16(p) * SFM_S105_SCALE * sign, fy = rd16(p + 2) * SFM_S105_SCALE * sign;
-			/* grid cells are 4x4 pixels */
-			long tx = lround((double)x + fx / 4.0), ty = lround((double)y + fy / 4.0);
+			long tx = lround((double)x + fx / cell_px), ty = lround((double)y + fy / cell_px);
 			if (tx < 0)
 				tx = 0;
 			if (ty < 0)

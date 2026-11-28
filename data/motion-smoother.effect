@@ -110,12 +110,6 @@ float2 decode_flow(float2 uv)
 	return b * flow_scale;
 }
 
-float cost9(float2 v, float2 a, float2 b, float2 c, float2 d, float2 e, float2 f, float2 g, float2 h, float2 i)
-{
-	return length(v - a) + length(v - b) + length(v - c) + length(v - d) + length(v - e) + length(v - f) +
-	       length(v - g) + length(v - h) + length(v - i);
-}
-
 float4 PSFlowPrep(VertInOut vert_in) : TARGET
 {
 	float2 uv = vert_in.uv;
@@ -131,18 +125,63 @@ float4 PSFlowPrep(VertInOut vert_in) : TARGET
 	float2 v6 = decode_flow(uv + float2(-t.x, t.y));
 	float2 v7 = decode_flow(uv + float2(0.0, t.y));
 	float2 v8 = decode_flow(uv + float2(t.x, t.y));
-	// vector median: the vector closest to all the others (keeps motion edges sharp)
+	// vector median: the vector with the smallest total distance to the other eight
+	// (keeps motion edges sharp). Each of the 36 distances is computed once.
+	float d01 = length(v0 - v1);
+	float d02 = length(v0 - v2);
+	float d03 = length(v0 - v3);
+	float d04 = length(v0 - v4);
+	float d05 = length(v0 - v5);
+	float d06 = length(v0 - v6);
+	float d07 = length(v0 - v7);
+	float d08 = length(v0 - v8);
+	float d12 = length(v1 - v2);
+	float d13 = length(v1 - v3);
+	float d14 = length(v1 - v4);
+	float d15 = length(v1 - v5);
+	float d16 = length(v1 - v6);
+	float d17 = length(v1 - v7);
+	float d18 = length(v1 - v8);
+	float d23 = length(v2 - v3);
+	float d24 = length(v2 - v4);
+	float d25 = length(v2 - v5);
+	float d26 = length(v2 - v6);
+	float d27 = length(v2 - v7);
+	float d28 = length(v2 - v8);
+	float d34 = length(v3 - v4);
+	float d35 = length(v3 - v5);
+	float d36 = length(v3 - v6);
+	float d37 = length(v3 - v7);
+	float d38 = length(v3 - v8);
+	float d45 = length(v4 - v5);
+	float d46 = length(v4 - v6);
+	float d47 = length(v4 - v7);
+	float d48 = length(v4 - v8);
+	float d56 = length(v5 - v6);
+	float d57 = length(v5 - v7);
+	float d58 = length(v5 - v8);
+	float d67 = length(v6 - v7);
+	float d68 = length(v6 - v8);
+	float d78 = length(v7 - v8);
+	float c0 = d01 + d02 + d03 + d04 + d05 + d06 + d07 + d08;
+	float c1 = d01 + d12 + d13 + d14 + d15 + d16 + d17 + d18;
+	float c2 = d02 + d12 + d23 + d24 + d25 + d26 + d27 + d28;
+	float c3 = d03 + d13 + d23 + d34 + d35 + d36 + d37 + d38;
+	float c4 = d04 + d14 + d24 + d34 + d45 + d46 + d47 + d48;
+	float c5 = d05 + d15 + d25 + d35 + d45 + d56 + d57 + d58;
+	float c6 = d06 + d16 + d26 + d36 + d46 + d56 + d67 + d68;
+	float c7 = d07 + d17 + d27 + d37 + d47 + d57 + d67 + d78;
+	float c8 = d08 + d18 + d28 + d38 + d48 + d58 + d68 + d78;
 	float2 best = v4;
-	float bc = cost9(v4, v0, v1, v2, v3, v4, v5, v6, v7, v8);
-	float c;
-	c = cost9(v0, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v0; }
-	c = cost9(v1, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v1; }
-	c = cost9(v2, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v2; }
-	c = cost9(v3, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v3; }
-	c = cost9(v5, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v5; }
-	c = cost9(v6, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v6; }
-	c = cost9(v7, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v7; }
-	c = cost9(v8, v0, v1, v2, v3, v4, v5, v6, v7, v8); if (c < bc) { bc = c; best = v8; }
+	float bc = c4;
+	if (c0 < bc) { bc = c0; best = v0; }
+	if (c1 < bc) { bc = c1; best = v1; }
+	if (c2 < bc) { bc = c2; best = v2; }
+	if (c3 < bc) { bc = c3; best = v3; }
+	if (c5 < bc) { bc = c5; best = v5; }
+	if (c6 < bc) { bc = c6; best = v6; }
+	if (c7 < bc) { bc = c7; best = v7; }
+	if (c8 < bc) { bc = c8; best = v8; }
 	return float4(best, 0.0, 1.0);
 }
 

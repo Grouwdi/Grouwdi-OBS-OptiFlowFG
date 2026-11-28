@@ -173,9 +173,9 @@ int main(void)
 				put(fwd, pitch, x, y, v, 0);
 				put(bwd, pitch, x, y, (int16_t)-v, 0);
 			}
-		double cons = sfm_fb_consistency(fwd, bwd, pitch, ow, oh, 1.0f, 4.0);
+		double cons = sfm_fb_consistency(fwd, bwd, pitch, ow, oh, 1.0f, 4.0, 4.0);
 		CHECK(cons > 0.95, "parallax motion is consistent (%.2f)", cons);
-		double consn = sfm_fb_consistency(fwd, bwd, pitch, ow, oh, -1.0f, 4.0);
+		double consn = sfm_fb_consistency(fwd, bwd, pitch, ow, oh, -1.0f, 4.0, 4.0);
 		CHECK(consn > 0.9, "still consistent with the other sign convention (%.2f)", consn);
 		/* scene cut: vectors are unrelated noise */
 		for (uint32_t y = 0; y < oh; y++)
@@ -183,7 +183,7 @@ int main(void)
 				put(fwd, pitch, x, y, (int16_t)((rand() % 200 - 100) * 32), (int16_t)((rand() % 100 - 50) * 32));
 				put(bwd, pitch, x, y, (int16_t)((rand() % 200 - 100) * 32), (int16_t)((rand() % 100 - 50) * 32));
 			}
-		double consc = sfm_fb_consistency(fwd, bwd, pitch, ow, oh, 1.0f, 4.0);
+		double consc = sfm_fb_consistency(fwd, bwd, pitch, ow, oh, 1.0f, 4.0, 4.0);
 		CHECK(consc < 0.1, "scene cut is inconsistent (%.2f)", consc);
 		free(fwd);
 		free(bwd);
