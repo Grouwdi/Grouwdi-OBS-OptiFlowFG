@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-FrameGen - retiming engine. See sc-timing.h.
+ * Grouwdi-OBS-OptiFlowFG - retiming engine. See sc-timing.h.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -25,6 +25,7 @@ void sct_init(struct sct_engine *e, int lookahead)
 	if (lookahead > SCT_MAX_LOOKAHEAD)
 		lookahead = SCT_MAX_LOOKAHEAD;
 	e->lookahead = lookahead;
+	e->fill_repeats = SCT_FILL_REPEATS_DEFAULT;
 	sct_reset(e);
 }
 
@@ -293,7 +294,11 @@ static struct sct_decision repeat_fill(struct sct_engine *e, int64_t k, int64_t 
 			continue;
 		if (i + 1 < e->count) {
 			struct sct_frame *a = frame_at(e, i), *b = frame_at(e, i + 1);
-			if (b->tick - a->tick <= 3) {
+			/* a run of r repeats leaves a gap of r + 1 ticks between new frames. Only fill runs
+			 * the lookahead can see whole, so a run is never half filled (that would look like a
+			 * hitch then a jump). */
+			int max_run = e->fill_repeats < e->lookahead ? e->fill_repeats : e->lookahead;
+			if (b->tick - a->tick <= max_run + 1) {
 				d.kind = SCT_INTERP;
 				d.a = a->tick;
 				d.b = b->tick;
@@ -304,6 +309,24 @@ static struct sct_decision repeat_fill(struct sct_engine *e, int64_t k, int64_t 
 		break;
 	}
 	return d;
+}
+
+int sct_run_length(const struct sct_engine *e, int64_t k, int64_t t)
+{
+	int64_t visible;
+	if (!get_visible(e, k, &visible))
+		return -1;
+	if (visible == k)
+		return 0;
+	for (int i = 0; i < e->count; i++) {
+		const struct sct_frame *f = &e->frames[(e->first + i) % SCT_FRAMES];
+		if (f->tick != visible)
+			continue;
+		if (i + 1 < e->count)
+			return (int)(e->frames[(e->first + i + 1) % SCT_FRAMES].tick - visible - 1);
+		return (int)(t - visible);
+	}
+	return -1;
 }
 
 struct sct_decision sct_decide(struct sct_engine *e, int64_t k, int64_t t)

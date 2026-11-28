@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-CPU reference for the Grouwdi-OBS-FrameGen motion pipeline.
+CPU reference for the Grouwdi-OBS-OptiFlowFG motion pipeline.
 
 Mirrors what the GPU filter does, so the algorithm can be measured exactly:
   1. each OBS tick, a frame is sampled from the capture source

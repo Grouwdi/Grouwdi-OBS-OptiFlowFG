@@ -1,5 +1,6 @@
 /* Tests for sc-flowmath.c */
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,6 +157,11 @@ int main(void)
 		CHECK(n == 576, "24x24 px of motion (mouth/hand) is seen: %zu changed pixels", n);
 		b[0] = (uint8_t)(a[0] + 1);
 		CHECK(sfm_count_changed(a, b, w, w, h, 2) == 576, "1-level rounding change is ignored");
+		/* the early-exit version: same answer to "at least 8 changed?", exact when unlimited */
+		CHECK(sfm_count_changed_limit(a, b, w, w, h, 2, (size_t)-1) == sfm_count_changed(a, b, w, w, h, 2),
+		      "limited count without a limit equals the full count");
+		CHECK(sfm_count_changed_limit(a, b, w, w, h, 2, 8) >= 8, "limited count still reaches the limit");
+		CHECK(sfm_count_changed_limit(a, a, w, w, h, 2, 8) == 0, "limited count: identical frames are 0");
 		free(a);
 		free(b);
 	}
@@ -172,9 +178,9 @@ int main(void)
 				put(fwd, pitch, x, y, v, 0);
 				put(bwd, pitch, x, y, (int16_t)-v, 0);
 			}
-		double cons = sfm_fb_consistency(fwd, bwd, pitch, ow, oh, 1.0f, 4.0);
+		double cons = sfm_fb_consistency(fwd, bwd, pitch, ow, oh, 1.0f, 4.0, 4.0);
 		CHECK(cons > 0.95, "parallax motion is consistent (%.2f)", cons);
-		double consn = sfm_fb_consistency(fwd, bwd, pitch, ow, oh, -1.0f, 4.0);
+		double consn = sfm_fb_consistency(fwd, bwd, pitch, ow, oh, -1.0f, 4.0, 4.0);
 		CHECK(consn > 0.9, "still consistent with the other sign convention (%.2f)", consn);
 		/* scene cut: vectors are unrelated noise */
 		for (uint32_t y = 0; y < oh; y++)
@@ -182,7 +188,7 @@ int main(void)
 				put(fwd, pitch, x, y, (int16_t)((rand() % 200 - 100) * 32), (int16_t)((rand() % 100 - 50) * 32));
 				put(bwd, pitch, x, y, (int16_t)((rand() % 200 - 100) * 32), (int16_t)((rand() % 100 - 50) * 32));
 			}
-		double consc = sfm_fb_consistency(fwd, bwd, pitch, ow, oh, 1.0f, 4.0);
+		double consc = sfm_fb_consistency(fwd, bwd, pitch, ow, oh, 1.0f, 4.0, 4.0);
 		CHECK(consc < 0.1, "scene cut is inconsistent (%.2f)", consc);
 		free(fwd);
 		free(bwd);
@@ -198,6 +204,22 @@ int main(void)
 		for (int i = 0; i < 10; i++)
 			sfm_cut_check(&low, 0.3);
 		CHECK(!sfm_cut_check(&low, 0.1), "no cut when consistency is always low (hard-to-match content)");
+	}
+
+	{
+		/* flow width cap for finer motion detail (max = Finest at 1280x720) */
+		const uint32_t MV = 1280 * 720;
+		CHECK(sfm_flow_width(1280, 2560, 1440, 4, MV) == 1280, "Standard keeps 1280");
+		CHECK(sfm_flow_width(2560, 2560, 1440, 4, MV) == 2560, "Standard allows full 2560");
+		CHECK(sfm_flow_width(2560, 2560, 1440, 2, MV) == 2560, "Fine allows 2560 (%u)",
+		      sfm_flow_width(2560, 2560, 1440, 2, MV));
+		CHECK(sfm_flow_width(2560, 2560, 1440, 1, MV) == 1280, "Finest lowers 2560 to 1280 (%u)",
+		      sfm_flow_width(2560, 2560, 1440, 1, MV));
+		CHECK(sfm_flow_width(1920, 2560, 1440, 1, MV) == 1280, "Finest lowers 1920 to 1280");
+		CHECK(sfm_flow_width(1280, 1920, 1080, 1, MV) == 1280, "Finest keeps 1280 on a 1080p source");
+		CHECK(sfm_flow_width(2560, 1920, 1080, 4, MV) == 1920, "never wider than the source");
+		uint32_t w = sfm_flow_width(2560, 3440, 1440, 1, MV);
+		CHECK(w % 2 == 0 && (uint64_t)w * (w * 1440 / 3440) <= MV, "ultrawide source stays within the cap (%u)", w);
 	}
 
 	printf("%s (%d failure%s)\n", fails ? "FAILED" : "ALL PASSED", fails, fails == 1 ? "" : "s");

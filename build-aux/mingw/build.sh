@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Windows release of Grouwdi-OBS-FrameGen on Linux with MinGW-w64:
+# Builds the Windows release of Grouwdi-OBS-OptiFlowFG on Linux with MinGW-w64:
 # the plugin DLL, the manual-install zip, and (if makensis is installed) the installer.
 #
 # Needs: x86_64-w64-mingw32-gcc / -dlltool / -windres / -strip, zip, and optionally
@@ -47,6 +47,8 @@ sed -e "s/@CMAKE_PROJECT_NAME@/$NAME/; s/@CMAKE_PROJECT_VERSION@/$VERSION/" \
 # Windows version resource
 # Windows wants a four-part numeric version: 1.0 -> 1,0,0 (the template adds the last ,0)
 IFS=. read -r V1 V2 V3 _ <<< "$VERSION"
+# test-build letters (1.1g) aren't allowed there: keep only the digits (1.1g -> 1,1,0)
+V1=${V1//[!0-9]/}; V2=${V2//[!0-9]/}; V3=${V3//[!0-9]/}
 VERSION_COMMAS="${V1:-0},${V2:-0},${V3:-0}"
 sed -e "s/@NAME@/$NAME/g; s/@VERSION@/$VERSION/g; s/@VERSION_COMMAS@/$VERSION_COMMAS/g" \
     "$HERE/version.rc.in" > "$B/version.rc"
@@ -56,8 +58,11 @@ T="$ROOT/third_party"
 CFLAGS=(-O2 -DWIN32 -D_WIN32_WINNT=0x0A00 -include "$HERE/msvc_shim.h"
 	-I"$ROOT/src" -I"$OBS_SRC/libobs" -I"$OBS_SRC/deps/w32-pthreads" -I"$B/gen"
 	-I"$T/cuda-shim" -I"$T/ffnvcodec" -I"$T/nvof"
-	-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers)
-for f in plugin-main capture-smoother-filter sc-core sc-timing sc-flowmath motion-smoother-filter sc-gpu; do
+	-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers
+	${EXTRA_CFLAGS:-})
+# EXTRA_CFLAGS=-DFG_DEV_TOOLS adds the development tools (Save sample frames); leave it unset
+# for public releases
+for f in plugin-main capture-smoother-filter sc-core sc-timing sc-flowmath sc-png motion-smoother-filter sc-gpu; do
 	$CC "${CFLAGS[@]}" -c "$ROOT/src/$f.c" -o "$B/$f.o"
 done
 $CC "${CFLAGS[@]}" -c "$B/plugin-support.c" -o "$B/plugin-support.o"
