@@ -180,7 +180,7 @@ struct sc_gpu {
 };
 
 /* what the next sc_gpu_create asks for (see sc_gpu_prefer) */
-static bool g_pref_both = true, g_pref_hints = true;
+static bool g_pref_both = true, g_pref_hints = false;
 
 static void set_err(struct sc_gpu *g, const char *fmt, ...)
 {

@@ -1126,8 +1126,7 @@ static void log_stats(struct msm *s, uint64_t now)
 	memset(s->run_filled, 0, sizeof(s->run_filled));
 	dstr_free(&msg);
 #ifdef FG_DEV_TOOLS
-	/* development builds: where the render thread's time went, and an A/B of handing the GPU
-	 * its work right away (every other window runs without it) */
+	/* development builds: where the render thread's time went */
 	obs_log(LOG_INFO,
 		"[%s] Timing (%s): whole filter avg %.2f ms, max %.2f ms. Queueing GPU work avg %.2f ms, max %.2f ms. "
 		"GPU work already done when needed: %u of %u frames. Optical flow: %s. Motion agreement avg %.3f.",
@@ -1144,9 +1143,6 @@ static void log_stats(struct msm *s, uint64_t now)
 		s->reinit = true;
 	}
 #endif
-	s->flush_on = !s->flush_on;
-	if (s->gpu)
-		sc_gpu_set_flush(s->gpu, s->flush_on);
 	{
 		uint64_t total = 0, acc = 0, sum = 0;
 		int p50 = -1, p90 = -1, p99 = -1;
