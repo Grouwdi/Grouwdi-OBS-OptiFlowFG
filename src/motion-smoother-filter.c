@@ -678,7 +678,9 @@ static bool create_flow_textures(struct msm *s)
 	return true;
 }
 
-/* ---------------- sample frames ---------------- */
+/* ---------------- sample frames (dev builds only) ---------------- */
+
+#ifdef FG_DEV_TOOLS
 
 /* sample files being written in the background; the filter waits for them before it is
  * destroyed, so OBS can't unload the plugin in the middle of a write */
@@ -917,6 +919,7 @@ static void maybe_stage_sample(struct msm *s, gs_texture_t *t0, gs_texture_t *t1
 	s->sample_alpha = alpha;
 	s->sample_mode = mode;
 }
+#endif /* FG_DEV_TOOLS: sample frames */
 
 /* raw NVIDIA flow -> UV-unit flow (calibrated sign), with the optional vector median */
 static void prep_flow(struct msm *s, gs_texture_t *raw, gs_texture_t *dst)
@@ -962,7 +965,9 @@ static int cmp_float(const void *a, const void *b)
 
 static void render_output(struct msm *s, const struct sct_decision *d, gs_texture_t *fallback)
 {
+#ifdef FG_DEV_TOOLS
 	sample_tick(s);
+#endif
 	gs_texture_t *t0 = NULL, *t1 = NULL;
 	struct slot *sb = NULL;
 	bool interp = false;
@@ -1046,15 +1051,11 @@ static void render_output(struct msm *s, const struct sct_decision *d, gs_textur
 		gs_enable_framebuffer_srgb(prev_srgb);
 		gs_texrender_end(s->out);
 		s->have_output = true;
+#ifdef FG_DEV_TOOLS
 		if (interp)
 			maybe_stage_sample(s, t0, t1, alpha, (int)d->mode, sb->motion, sb->cons,
-					   s->fallback_on ? sb->frame_bad : 0.0f,
-#ifdef FG_DEV_TOOLS
-					   sb->dev_cost
-#else
-					   NULL
+					   s->fallback_on ? sb->frame_bad : 0.0f, sb->dev_cost);
 #endif
-			);
 	}
 	gs_blend_state_pop();
 }
@@ -1674,9 +1675,11 @@ static void *msm_create(obs_data_t *settings, obs_source_t *context)
 static void msm_destroy(void *data)
 {
 	struct msm *s = data;
+#ifdef FG_DEV_TOOLS
 	/* let any sample frames still being written finish (a fraction of a second; at most 5 s) */
 	for (int i = 0; i < 500 && g_sample_jobs > 0; i++)
 		os_sleep_ms(10);
+#endif
 	obs_enter_graphics();
 	free_gpu(s);
 	gs_effect_destroy(s->effect);
