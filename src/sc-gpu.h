@@ -36,11 +36,17 @@ struct sc_gpu;
 struct sc_gpu_result {
 	const uint8_t *thumb;     /* SC_THUMB_W x SC_THUMB_H, pitch SC_THUMB_W */
 	bool has_flow;            /* false if there was no reference frame yet */
-	const uint8_t *fwd;       /* raw flow, input = previous new frame, reference = this frame */
+	const uint8_t *fwd;       /* raw flow, input = previous new frame, reference = this frame;
+				     NULL when only the GPU-averaged flow came back (has_avg) */
 	const uint8_t *bwd;       /* raw flow, input = this frame, reference = previous new frame */
 	size_t flow_pitch;        /* bytes per row of fwd/bwd */
 	uint32_t ow, oh;          /* flow grid size (vectors per row / column) */
-	const uint8_t *gray_cur;  /* this frame's gray image, flow_w x flow_h, pitch flow_w (always) */
+	bool has_avg;             /* flow averaged on the GPU to the checks' grid (owa x oha, pitch owa*4) */
+	const uint8_t *avg_fwd, *avg_bwd;
+	bool has_changed;         /* changed-pixel count made on the GPU (false for the first frame) */
+	uint32_t changed;
+	const uint8_t *gray_cur;  /* this frame's gray image, flow_w x flow_h, pitch flow_w;
+				     NULL when the GPU counted the changes and calibration is done */
 	bool has_gray;            /* gray_prev valid (only when requested in submit) */
 	const uint8_t *gray_prev; /* reference frame's gray image */
 	double wait_ms;           /* time spent waiting for the GPU in collect */
@@ -74,6 +80,15 @@ void sc_gpu_destroy(struct sc_gpu *g);
  * the filter then uploads flow from the CPU copy instead.
  */
 bool sc_gpu_set_flow_targets(struct sc_gpu *g, void *const *tex01, void *const *tex10, int n);
+
+/*
+ * Optional, after create: run the motion checks' heavy parts on the GPU. Repeat detection
+ * (pixels changed by at least min_delta) and averaging the flow k x k to owa x oha (k > 1)
+ * then happen there, and only their small results come back to the CPU. Runs a self-test;
+ * returns false (and the filter keeps everything on the CPU) if the driver or GPU can't.
+ */
+bool sc_gpu_enable_checks(struct sc_gpu *g, uint32_t k, uint32_t owa, uint32_t oha, int min_delta);
+bool sc_gpu_checks_on(const struct sc_gpu *g);
 
 /* Queue copies of the two render targets and, if a reference exists, both flows.
  * flow_target: index of the registered flow texture pair to fill on the GPU, or -1. */

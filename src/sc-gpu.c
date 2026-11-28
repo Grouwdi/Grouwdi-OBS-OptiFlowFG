@@ -32,6 +32,7 @@ typedef struct NV_OF_ROI_RECT NV_OF_ROI_RECT;
 #include <string.h>
 
 #include "sc-gpu.h"
+#include "sc-kernels-ptx.h"
 
 /* ---------------- runtime-loaded CUDA driver functions ---------------- */
 
@@ -82,6 +83,36 @@ static const struct {
 	CUDA_SYM(cuGetErrorString, "cuGetErrorString"),
 };
 
+/* optional: for the motion-check kernels (sc_gpu_enable_checks); a driver without
+ * them just keeps the checks on the CPU */
+struct cuda_kfns {
+	tcuModuleLoadData *cuModuleLoadData;
+	tcuModuleUnload *cuModuleUnload;
+	tcuModuleGetFunction *cuModuleGetFunction;
+	tcuLaunchKernel *cuLaunchKernel;
+	tcuMemAlloc_v2 *cuMemAlloc;
+	tcuMemFree_v2 *cuMemFree;
+	tcuMemsetD8Async *cuMemsetD8Async;
+	tcuMemsetD32Async *cuMemsetD32Async;
+	tcuMemcpyDtoHAsync_v2 *cuMemcpyDtoHAsync;
+};
+
+#define CUDA_KSYM(field, name) {offsetof(struct cuda_kfns, field), name}
+static const struct {
+	size_t offset;
+	const char *name;
+} cuda_ksyms[] = {
+	CUDA_KSYM(cuModuleLoadData, "cuModuleLoadData"),
+	CUDA_KSYM(cuModuleUnload, "cuModuleUnload"),
+	CUDA_KSYM(cuModuleGetFunction, "cuModuleGetFunction"),
+	CUDA_KSYM(cuLaunchKernel, "cuLaunchKernel"),
+	CUDA_KSYM(cuMemAlloc, "cuMemAlloc_v2"),
+	CUDA_KSYM(cuMemFree, "cuMemFree_v2"),
+	CUDA_KSYM(cuMemsetD8Async, "cuMemsetD8Async"),
+	CUDA_KSYM(cuMemsetD32Async, "cuMemsetD32Async"),
+	CUDA_KSYM(cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2"),
+};
+
 typedef NV_OF_STATUS(NVOFAPI *PFN_NvOFAPICreateInstanceCuda)(uint32_t apiVer, NV_OF_CUDA_API_FUNCTION_LIST *list);
 
 struct sc_gpu {
@@ -113,6 +144,25 @@ struct sc_gpu {
 	/* what the last submit queued */
 	bool submitted, sub_flow, sub_gray;
 	int sub_cur, sub_ref;
+	bool sub_gray_host;  /* this frame's gray was copied to the CPU */
+	bool sub_full_flow;  /* full flow was copied to the CPU */
+	bool sub_reduced;    /* averaged flow was copied to the CPU */
+	bool sub_counted;    /* changed-pixel count was made on the GPU */
+
+	/* motion checks on the GPU (sc_gpu_enable_checks) */
+	struct cuda_kfns ck;
+	CUmodule mod;
+	CUfunction f_reduce, f_changed;
+	bool checks;
+	int min_delta;
+	uint32_t ak, owa, oha;       /* analysis grid; ak > 1 = flow is averaged on the GPU */
+	CUdeviceptr d_gray[2];       /* this and the previous frame's gray, for the change count */
+	CUdeviceptr d_ared[2];       /* averaged flow, forward / backward */
+	CUdeviceptr d_count;
+	int dg;                      /* d_gray slot written by the next submit */
+	bool dg_prev;                /* the other slot holds the previous submit's gray */
+	uint8_t *h_ared[2];
+	uint32_t *h_count;
 
 	char err[256];
 };
@@ -450,6 +500,157 @@ done:
 	return g;
 }
 
+/* ---------------- motion checks on the GPU ---------------- */
+
+/* Needs the context current. Safe on a partly set up state. */
+static void free_checks(struct sc_gpu *g)
+{
+	g->checks = false;
+	if (!g->ck.cuMemFree)
+		return;
+	for (int i = 0; i < 2; i++) {
+		if (g->d_gray[i])
+			g->ck.cuMemFree(g->d_gray[i]);
+		if (g->d_ared[i])
+			g->ck.cuMemFree(g->d_ared[i]);
+		if (g->h_ared[i])
+			g->cu.cuMemFreeHost(g->h_ared[i]);
+		g->d_gray[i] = g->d_ared[i] = 0;
+		g->h_ared[i] = NULL;
+	}
+	if (g->d_count)
+		g->ck.cuMemFree(g->d_count);
+	if (g->h_count)
+		g->cu.cuMemFreeHost(g->h_count);
+	if (g->mod)
+		g->ck.cuModuleUnload(g->mod);
+	g->d_count = 0;
+	g->h_count = NULL;
+	g->mod = NULL;
+	g->f_reduce = g->f_changed = NULL;
+}
+
+static bool launch_changed(struct sc_gpu *g, CUdeviceptr a, CUdeviceptr b)
+{
+	unsigned long long pitch = g->fw;
+	unsigned w = g->fw, h = g->fh;
+	int md = g->min_delta;
+	CUdeviceptr cnt = g->d_count;
+	void *args[] = {&a, &b, &pitch, &w, &h, &md, &cnt};
+	const unsigned segs = (w + 31) / 32; /* SCK_SEG pixels per thread */
+	return cu_ok(g, g->ck.cuMemsetD32Async(g->d_count, 0, 1, g->stream), "clear change count") &&
+	       cu_ok(g,
+		     g->ck.cuLaunchKernel(g->f_changed, (segs + 31) / 32, (h + 7) / 8, 1, 32, 8, 1, 0, g->stream, args,
+					  NULL),
+		     "change count kernel") &&
+	       cu_ok(g, g->ck.cuMemcpyDtoHAsync(g->h_count, g->d_count, 4, g->stream), "copy change count");
+}
+
+/* src: ow x oh raw flow with the given pitch, averaged k x k into d_ared[i] (owa x oha) */
+static bool launch_reduce(struct sc_gpu *g, CUdeviceptr src, unsigned long long pitch, unsigned ow, unsigned oh,
+			  unsigned k, int i)
+{
+	unsigned owa = g->owa, oha = g->oha;
+	CUdeviceptr dst = g->d_ared[i];
+	void *args[] = {&src, &pitch, &ow, &oh, &k, &dst, &owa, &oha};
+	return cu_ok(g,
+		     g->ck.cuLaunchKernel(g->f_reduce, (owa + 15) / 16, (oha + 15) / 16, 1, 16, 16, 1, 0, g->stream,
+					  args, NULL),
+		     "flow average kernel") &&
+	       cu_ok(g, g->ck.cuMemcpyDtoHAsync(g->h_ared[i], dst, (size_t)owa * oha * 4, g->stream),
+		     "copy averaged flow");
+}
+
+bool sc_gpu_enable_checks(struct sc_gpu *g, uint32_t k, uint32_t owa, uint32_t oha, int min_delta)
+{
+	CUcontext dummy;
+	void *p = NULL;
+	bool ok = false;
+	if (!g || g->checks)
+		return g && g->checks;
+	for (size_t i = 0; i < sizeof(cuda_ksyms) / sizeof(cuda_ksyms[0]); i++) {
+		FARPROC f = GetProcAddress(g->cuda_dll, cuda_ksyms[i].name);
+		if (!f) {
+			set_err(g, "nvcuda.dll is missing %s", cuda_ksyms[i].name);
+			memset(&g->ck, 0, sizeof(g->ck));
+			return false;
+		}
+		memcpy((uint8_t *)&g->ck + cuda_ksyms[i].offset, &f, sizeof(f));
+	}
+	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
+		return false;
+	g->ak = k ? k : 1;
+	g->owa = owa;
+	g->oha = oha;
+	g->min_delta = min_delta;
+	const size_t gray = (size_t)g->fw * g->fh, ared = (size_t)owa * oha * 4;
+	/* the driver compiles the embedded PTX for this GPU here */
+	if (!cu_ok(g, g->ck.cuModuleLoadData(&g->mod, sc_kernels_ptx), "load kernels") ||
+	    !cu_ok(g, g->ck.cuModuleGetFunction(&g->f_reduce, g->mod, "sc_flow_reduce"), "find kernel") ||
+	    !cu_ok(g, g->ck.cuModuleGetFunction(&g->f_changed, g->mod, "sc_gray_changed"), "find kernel") ||
+	    !cu_ok(g, g->ck.cuMemAlloc(&g->d_gray[0], gray), "alloc") ||
+	    !cu_ok(g, g->ck.cuMemAlloc(&g->d_gray[1], gray), "alloc") ||
+	    !cu_ok(g, g->ck.cuMemAlloc(&g->d_count, 4), "alloc") ||
+	    !cu_ok(g, g->cu.cuMemHostAlloc(&p, 4, 0), "host alloc"))
+		goto done;
+	g->h_count = p;
+	if (g->ak > 1) {
+		for (int i = 0; i < 2; i++) {
+			if (!cu_ok(g, g->ck.cuMemAlloc(&g->d_ared[i], ared), "alloc") ||
+			    !cu_ok(g, g->cu.cuMemHostAlloc(&p, ared, 0), "host alloc"))
+				goto done;
+			g->h_ared[i] = p;
+		}
+	}
+
+	/* self-test on this GPU: two gray images that differ everywhere must count every
+	 * pixel, and averaging flow that is 257 everywhere must give 257. If not, stay on the CPU. */
+	*g->h_count = 0;
+	if (g->ak > 1)
+		memset(g->h_ared[0], 0x55, ared);
+	if (!cu_ok(g, g->ck.cuMemsetD8Async(g->d_gray[0], 10, gray, g->stream), "self-test") ||
+	    !cu_ok(g, g->ck.cuMemsetD8Async(g->d_gray[1], 10 + (unsigned char)(min_delta > 0 ? min_delta : 1), gray,
+					     g->stream),
+		   "self-test") ||
+	    !launch_changed(g, g->d_gray[1], g->d_gray[0]))
+		goto done;
+	if (g->ak > 1) {
+		/* stand-in flow: every byte 0x01, so every int16 is 257; the output starts at 0 */
+		if (!cu_ok(g, g->ck.cuMemsetD8Async(g->d_ared[1], 1, ared, g->stream), "self-test") ||
+		    !cu_ok(g, g->ck.cuMemsetD8Async(g->d_ared[0], 0, ared, g->stream), "self-test"))
+			goto done;
+		if (!launch_reduce(g, g->d_ared[1], (unsigned long long)owa * 4, owa, oha, 1, 0))
+			goto done;
+	}
+	if (!cu_ok(g, g->cu.cuStreamSynchronize(g->stream), "self-test"))
+		goto done;
+	if (*g->h_count != (uint32_t)gray) {
+		set_err(g, "GPU check self-test counted %u of %u pixels", *g->h_count, (unsigned)gray);
+		goto done;
+	}
+	if (g->ak > 1) {
+		for (size_t i = 0; i < ared; i++)
+			if (g->h_ared[0][i] != 1) {
+				set_err(g, "GPU check self-test: flow average wrong");
+				goto done;
+			}
+	}
+	g->dg = 0;
+	g->dg_prev = false;
+	g->checks = true;
+	ok = true;
+done:
+	if (!ok)
+		free_checks(g);
+	g->cu.cuCtxPopCurrent(&dummy);
+	return ok;
+}
+
+bool sc_gpu_checks_on(const struct sc_gpu *g)
+{
+	return g && g->checks;
+}
+
 void sc_gpu_destroy(struct sc_gpu *g)
 {
 	if (!g)
@@ -457,6 +658,7 @@ void sc_gpu_destroy(struct sc_gpu *g)
 	if (g->ctx && g->cu.cuCtxPushCurrent && g->cu.cuCtxPushCurrent(g->ctx) == CUDA_SUCCESS) {
 		if (g->stream)
 			g->cu.cuStreamSynchronize(g->stream);
+		free_checks(g);
 		if (g->hof) {
 			if (g->out_fwd)
 				g->of.nvOFDestroyGPUBufferCuda(g->out_fwd);
@@ -578,20 +780,45 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 		goto done;
 	mapped = false;
 
-	/* every frame: this frame's gray image to the CPU, for exact repeat detection */
-	memset(&c, 0, sizeof(c));
-	c.srcMemoryType = CU_MEMORYTYPE_ARRAY;
-	c.srcArray = g->of.nvOFGPUBufferGetCUarray(g->in[g->cur]);
-	c.dstMemoryType = CU_MEMORYTYPE_HOST;
-	c.dstHost = g->h_gray[1];
-	c.dstPitch = g->fw;
-	c.WidthInBytes = g->fw;
-	c.Height = g->fh;
-	if (!copy2d(g, &c, "copy gray to host"))
-		goto done;
-
 	g->sub_flow = g->ref >= 0;
 	g->sub_gray = want_gray && g->sub_flow;
+	g->sub_counted = g->sub_reduced = g->sub_full_flow = false;
+
+	/* repeat detection: count the pixels that changed since the last frame. On the GPU
+	 * when the checks are on (only a 4-byte count comes back), else on the CPU. */
+	if (g->checks) {
+		memset(&c, 0, sizeof(c));
+		c.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+		c.srcArray = g->of.nvOFGPUBufferGetCUarray(g->in[g->cur]);
+		c.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+		c.dstDevice = g->d_gray[g->dg];
+		c.dstPitch = g->fw;
+		c.WidthInBytes = g->fw;
+		c.Height = g->fh;
+		if (!copy2d(g, &c, "copy gray on the GPU"))
+			goto done;
+		if (g->dg_prev) {
+			if (!launch_changed(g, g->d_gray[g->dg], g->d_gray[1 - g->dg]))
+				goto done;
+			g->sub_counted = true;
+		}
+		g->dg = 1 - g->dg;
+		g->dg_prev = true;
+	}
+	/* calibration compares gray images on the CPU, so it still needs them */
+	g->sub_gray_host = !g->checks || g->sub_gray;
+	if (g->sub_gray_host) {
+		memset(&c, 0, sizeof(c));
+		c.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+		c.srcArray = g->of.nvOFGPUBufferGetCUarray(g->in[g->cur]);
+		c.dstMemoryType = CU_MEMORYTYPE_HOST;
+		c.dstHost = g->h_gray[1];
+		c.dstPitch = g->fw;
+		c.WidthInBytes = g->fw;
+		c.Height = g->fh;
+		if (!copy2d(g, &c, "copy gray to host"))
+			goto done;
+	}
 	g->sub_cur = g->cur;
 	g->sub_ref = g->ref;
 
@@ -644,8 +871,19 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 
 		const size_t pitch = g->out_stride.strideInfo[0].strideXInBytes;
 		NvOFGPUBufferHandle outs[2] = {g->out_fwd, g->out_bwd};
+		/* the motion checks only need the flow averaged to their grid: do that on the GPU
+		 * and bring back just the small result */
+		g->sub_reduced = g->checks && g->ak > 1;
+		if (g->sub_reduced)
+			for (int i = 0; i < 2; i++)
+				if (!launch_reduce(g, g->of.nvOFGPUBufferGetCUdeviceptr(outs[i]), pitch, g->ow, g->oh,
+						   g->ak, i))
+					goto done;
+		/* the full flow comes to the CPU only if it is used there: the analysis needs it
+		 * as is (no averaging), or the filter uploads it (no GPU sharing) */
+		g->sub_full_flow = !g->sub_reduced || flow_target < 0;
 		uint8_t *dsts[2] = {g->h_fwd, g->h_bwd};
-		for (int i = 0; i < 2; i++) {
+		for (int i = 0; i < 2 && g->sub_full_flow; i++) {
 			memset(&c, 0, sizeof(c));
 			c.srcMemoryType = CU_MEMORYTYPE_DEVICE;
 			c.srcDevice = g->of.nvOFGPUBufferGetCUdeviceptr(outs[i]);
@@ -701,14 +939,19 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 	r->wait_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
 	r->thumb = g->h_thumb;
 	r->has_flow = g->sub_flow;
-	r->fwd = g->h_fwd;
-	r->bwd = g->h_bwd;
+	r->fwd = g->sub_flow && g->sub_full_flow ? g->h_fwd : NULL;
+	r->bwd = g->sub_flow && g->sub_full_flow ? g->h_bwd : NULL;
 	r->flow_pitch = (size_t)g->ow * 4;
 	r->ow = g->ow;
 	r->oh = g->oh;
+	r->has_avg = g->sub_flow && g->sub_reduced;
+	r->avg_fwd = r->has_avg ? g->h_ared[0] : NULL;
+	r->avg_bwd = r->has_avg ? g->h_ared[1] : NULL;
+	r->has_changed = g->sub_counted;
+	r->changed = g->sub_counted ? *g->h_count : 0;
 	r->has_gray = g->sub_gray;
 	r->gray_prev = g->h_gray[0];
-	r->gray_cur = g->h_gray[1];
+	r->gray_cur = g->sub_gray_host ? g->h_gray[1] : NULL;
 	return true;
 }
 

@@ -140,6 +140,7 @@ struct msm {
 	uint32_t cx, cy, fw, fh, ow, oh;
 	uint32_t grid;     /* pixels per flow vector in use */
 	bool gpu_direct;   /* flow goes straight from NVIDIA's engine into the textures */
+	bool gpu_checks;   /* repeat detection and flow averaging run on the GPU */
 	uint32_t ana_k;    /* flow vectors per motion-analysis cell, per axis (1 = use as is) */
 	uint32_t owa, oha; /* motion-analysis grid: about 320 cells wide at any flow setting */
 	uint8_t *rawa_fwd, *rawa_bwd; /* flow averaged to the analysis grid (only when ana_k > 1) */
@@ -176,7 +177,7 @@ struct msm {
 	uint32_t n_frame_bad; /* generated frames shown as a blend because the motion was unreliable */
 	double wait_sum, wait_max;
 	uint32_t run_total[6], run_filled[6]; /* repeat frames by run length 1..4, 5+ (index 5) */
-	double flowcpu_sum, flowcpu_max; /* ms spent preparing flow for the GPU, per new frame */
+	double flowcpu_sum, flowcpu_max; /* ms of CPU work on each frame's results (motion checks) */
 	uint32_t flowcpu_n;
 
 	/* "Save sample frames": real before / generated / real after, SAMPLE_SETS times */
@@ -401,6 +402,10 @@ static bool init_gpu(struct msm *s)
 		set_status(s, "Could not create GPU textures.");
 		return false;
 	}
+	s->gpu_checks = sc_gpu_enable_checks(s->gpu, s->ana_k, s->owa, s->oha, DUP_MIN_DELTA);
+	if (!s->gpu_checks)
+		obs_log(LOG_WARNING, "[%s] Motion checks stay on the CPU (%s).", obs_source_get_name(s->context),
+			sc_gpu_error(s->gpu));
 	s->scratch = bmalloc(sizeof(float) * s->owa * s->oha);
 	if (s->ana_k > 1) {
 		s->rawa_fwd = bmalloc((size_t)s->owa * 4 * s->oha);
@@ -425,9 +430,11 @@ static bool init_gpu(struct msm *s)
 		"to %d repeats",
 		obs_source_get_name(s->context), s->cx, s->cy, fw, fh, s->grid, s->grid, s->delay_frames,
 		s->fill_repeats);
-	obs_log(LOG_INFO, "[%s] Flow path: %s. Vector cleanup %s, motion fallback %s, occlusion blend %s.",
+	obs_log(LOG_INFO,
+		"[%s] Flow path: %s. Motion checks: %s. Vector cleanup %s, motion fallback %s, occlusion blend %s.",
 		obs_source_get_name(s->context),
-		s->gpu_direct ? "stays on the GPU" : "CPU copy (GPU sharing unavailable)", s->clean_on ? "on" : "off",
+		s->gpu_direct ? "stays on the GPU" : "CPU copy (GPU sharing unavailable)",
+		s->gpu_checks ? "on the GPU" : "on the CPU", s->clean_on ? "on" : "off",
 		s->fallback_on ? "on" : "off", s->occl_on ? "on" : "off");
 	/* every warning goes to the log; the status line shows the first one */
 	bool warned = false;
@@ -686,14 +693,14 @@ static void finish_sample(struct msm *s)
 		    "generated frame position between the two real frames: %.3f, motion score %.1f\n"
 		    "motion agreement %.2f (recent normal %.2f), whole-frame blend %.2f\n"
 		    "rule: %s\n"
-		    "source %ux%u, flow %ux%u, motion detail %ux%u, flow path: %s\n"
+		    "source %ux%u, flow %ux%u, motion detail %ux%u, flow path: %s, motion checks: %s\n"
 		    "vector cleanup: %s, motion fallback: %s, occlusion blend: %s, optical flow quality: %d (0 fast, 1 "
 		    "medium, 2 slow)\n"
 		    "delay %d frames, fill up to %d repeats, smoothness setting snap %.2f, fill only: %s\n",
 		    PLUGIN_VERSION, s->sample_set, s->sample_alpha, s->sample_best, s->sample_cons, s->sample_normal,
 		    s->sample_frame_bad,
 		    s->sample_mode >= 0 && s->sample_mode <= 4 ? modes[s->sample_mode] : "?", s->cx, s->cy, s->fw,
-		    s->fh, s->grid, s->grid, s->gpu_direct ? "GPU" : "CPU copy", s->clean_on ? "on" : "off",
+		    s->fh, s->grid, s->grid, s->gpu_direct ? "GPU" : "CPU copy", s->gpu_checks ? "GPU" : "CPU", s->clean_on ? "on" : "off",
 		    s->fallback_on ? "on" : "off", s->occl_on ? "on" : "off", s->quality, s->delay_frames, s->fill_repeats, s->snap,
 		    s->fill_only ? "yes" : "no");
 
@@ -967,7 +974,7 @@ static void log_stats(struct msm *s, uint64_t now)
 		    "Last %.0f s: %u new frames, %u repeated, %u smoothed (pan %u, timing %u, fill %u), "
 		    "%u shown as-is (%u of them real frames chosen to avoid ghosting), %u scene cuts, "
 		    "%u blended because the motion was unreliable. "
-		    "GPU wait avg %.2f ms, max %.2f ms. Flow prep avg %.2f ms, max %.2f ms. "
+		    "GPU wait avg %.2f ms, max %.2f ms. CPU work per frame avg %.2f ms, max %.2f ms. "
 		    "Flow direction calibration: %s.",
 		    secs, s->n_new, s->n_repeat, s->n_interp, s->n_pan, s->n_cad, s->n_fill, s->n_pass, s->n_snapped,
 		    s->n_cuts, s->n_frame_bad, avg_wait, s->wait_max, avg_flowcpu, s->flowcpu_max, cal);
@@ -1003,12 +1010,19 @@ static bool collect_pending(struct msm *s)
 	if (r.wait_ms > s->wait_max)
 		s->wait_max = r.wait_ms;
 
-	size_t changed = s->have_prev_gray
-				 ? sfm_count_changed(r.gray_cur, s->prev_gray, s->fw, s->fw, s->fh, DUP_MIN_DELTA)
-				 : (size_t)s->fw * s->fh;
+	uint64_t cpu_t0 = os_gettime_ns();
+	/* repeat detection: the GPU counts the changed pixels when it can (gpu_checks) */
+	size_t changed = (size_t)s->fw * s->fh; /* nothing to compare with: treat as new */
+	if (s->have_prev_gray) {
+		if (r.has_changed)
+			changed = r.changed;
+		else if (r.gray_cur && !s->gpu_checks)
+			changed = sfm_count_changed(r.gray_cur, s->prev_gray, s->fw, s->fw, s->fh, DUP_MIN_DELTA);
+	}
 	s->last_changed = (uint32_t)changed;
 	bool is_new = changed >= DUP_MIN_PIXELS;
-	memcpy(s->prev_gray, r.gray_cur, (size_t)s->fw * s->fh);
+	if (!s->gpu_checks && r.gray_cur)
+		memcpy(s->prev_gray, r.gray_cur, (size_t)s->fw * s->fh);
 	s->have_prev_gray = true;
 
 	double gx = 0, gy = 0;
@@ -1021,13 +1035,18 @@ static bool collect_pending(struct msm *s)
 	sl->frame_bad = 0.0f;
 
 	if (is_new && r.has_flow) {
-		uint64_t flow_t0 = os_gettime_ns();
 		/* motion analysis runs on its own fixed-size grid (see init_gpu); the full-detail
 		 * flow is only used for building the frames */
 		const uint8_t *a_fwd = r.fwd, *a_bwd = r.bwd;
 		size_t a_pitch = r.flow_pitch;
 		uint32_t a_ow = r.ow, a_oh = r.oh;
-		if (s->ana_k > 1) {
+		if (r.has_avg) { /* already averaged on the GPU */
+			a_fwd = r.avg_fwd;
+			a_bwd = r.avg_bwd;
+			a_pitch = (size_t)s->owa * 4;
+			a_ow = s->owa;
+			a_oh = s->oha;
+		} else if (s->ana_k > 1) {
 			sfm_downsample_raw(r.fwd, r.flow_pitch, r.ow, r.oh, s->ana_k, s->rawa_fwd, s->owa, s->oha);
 			sfm_downsample_raw(r.bwd, r.flow_pitch, r.ow, r.oh, s->ana_k, s->rawa_bwd, s->owa, s->oha);
 			a_fwd = s->rawa_fwd;
@@ -1100,12 +1119,12 @@ static bool collect_pending(struct msm *s)
 			sl->prep_pending = true; /* most frames are never interpolated from (Fill only) */
 			sl->has_flow = true;
 		}
-		double flow_ms = (double)(os_gettime_ns() - flow_t0) / 1e6;
-		s->flowcpu_sum += flow_ms;
-		s->flowcpu_n++;
-		if (flow_ms > s->flowcpu_max)
-			s->flowcpu_max = flow_ms;
 	}
+	double cpu_ms = (double)(os_gettime_ns() - cpu_t0) / 1e6;
+	s->flowcpu_sum += cpu_ms;
+	s->flowcpu_n++;
+	if (cpu_ms > s->flowcpu_max)
+		s->flowcpu_max = cpu_ms;
 
 	if (is_new) {
 		sl->used = true;

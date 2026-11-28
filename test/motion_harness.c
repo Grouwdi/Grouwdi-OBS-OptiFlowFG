@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "sc-flowmath.h"
+#include "sc-kernels-body.h" /* the GPU check math, run on the CPU like the real kernels */
 #include "sc-gpu.h"
 #include "sc-timing.h"
 
@@ -460,6 +461,15 @@ struct sc_gpu {
 	struct gs_texture *ft01[SC_MAX_FLOW_TARGETS], *ft10[SC_MAX_FLOW_TARGETS];
 	int n_ft;
 	uint8_t gray[2][FW * FH];
+	/* GPU motion checks (emulated with the kernel bodies) */
+	bool checks;
+	uint32_t ak, owa, oha;
+	int md;
+	uint8_t dgray[2][FW * FH];
+	int dg;
+	bool dg_prev, sub_counted, sub_reduced, sub_full, sub_gray_host;
+	uint32_t count;
+	uint8_t afwd[FW * 4 * FH], abwd[FW * 4 * FH];
 };
 static uint8_t g_tex_row[8192 * 2];
 static void fill_raw(uint8_t *raw, double px)
@@ -549,6 +559,22 @@ bool sc_gpu_set_flow_targets(struct sc_gpu *g, void *const *t01, void *const *t1
 	return true;
 }
 bool sc_gpu_grid_fallback(const struct sc_gpu *g) { return g->fallback; }
+static bool g_mock_checks = true; /* the GPU motion checks load and pass their self-test */
+static int g_gpu_counts, g_gpu_averages;
+bool sc_gpu_enable_checks(struct sc_gpu *g, uint32_t k, uint32_t owa, uint32_t oha, int min_delta)
+{
+	if (!g_mock_checks)
+		return false;
+	g->checks = true;
+	g->ak = k ? k : 1;
+	g->owa = owa;
+	g->oha = oha;
+	g->md = min_delta;
+	g->dg = 0;
+	g->dg_prev = false;
+	return true;
+}
+bool sc_gpu_checks_on(const struct sc_gpu *g) { return g->checks; }
 bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 {
 	g_submits++;
@@ -559,7 +585,27 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 	g->sub_gray = want_gray && g->sub_flow;
 	g->sub_cur = g->cur;
 	g->sub_ref = g->ref;
-	fill_gray(g->gray[1], g_world_pos, g_world_content); /* always: repeat detection */
+	g->sub_counted = g->sub_reduced = false;
+	g->sub_full = true;
+	if (g->checks) {
+		fill_gray(g->dgray[g->dg], g_world_pos, g_world_content);
+		if (g->dg_prev) {
+			unsigned long long n = 0;
+			for (uint32_t y = 0; y < FH; y++)
+				for (unsigned sg = 0; sg < (FW + SCK_SEG - 1) / SCK_SEG; sg++)
+					n += sck_count_segment(g->dgray[g->dg], g->dgray[1 - g->dg], FW, FW, y, sg, g->md);
+			g->count = (uint32_t)n;
+			g->sub_counted = true;
+			g_gpu_counts++;
+		}
+		g->dg = 1 - g->dg;
+		g->dg_prev = true;
+	}
+	g->sub_gray_host = !g->checks || g->sub_gray;
+	if (g->sub_gray_host)
+		fill_gray(g->gray[1], g_world_pos, g_world_content);
+	else
+		memset(g->gray[1], 0xEE, sizeof(g->gray[1])); /* must not be read */
 	if (g->sub_flow) {
 		double pc = g->pos[g->cur], pr = g->pos[g->ref];
 		/* convention H+: in(p) = ref(p + E). fwd: in=prev ref=cur -> E = prev - cur */
@@ -598,6 +644,20 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 			g->ft10[flow_target]->uploads++;
 			g_direct_copies++;
 		}
+		g->sub_reduced = g->checks && g->ak > 1;
+		if (g->sub_reduced) {
+			for (uint32_t ya = 0; ya < g->oha; ya++)
+				for (uint32_t xa = 0; xa < g->owa; xa++) {
+					sck_reduce_cell(g->fwd, (size_t)g_ow * 4, g_ow, g_oh, g->ak, g->afwd, g->owa, xa, ya);
+					sck_reduce_cell(g->bwd, (size_t)g_ow * 4, g_ow, g_oh, g->ak, g->abwd, g->owa, xa, ya);
+				}
+			g_gpu_averages++;
+		}
+		g->sub_full = !g->sub_reduced || flow_target < 0;
+		if (!g->sub_full) { /* not copied to the CPU: poison so a stray read shows up */
+			memset(g->fwd, 0xEE, sizeof(g->fwd));
+			memset(g->bwd, 0xEE, sizeof(g->bwd));
+		}
 	}
 	g->submitted = true;
 	return true;
@@ -610,14 +670,19 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 	g->submitted = false;
 	r->thumb = g->thumb;
 	r->has_flow = g->sub_flow;
-	r->fwd = g->fwd;
-	r->bwd = g->bwd;
+	r->fwd = g->sub_flow && g->sub_full ? g->fwd : NULL;
+	r->bwd = g->sub_flow && g->sub_full ? g->bwd : NULL;
 	r->flow_pitch = (size_t)g_ow * 4;
 	r->ow = g_ow;
 	r->oh = g_oh;
+	r->has_avg = g->sub_flow && g->sub_reduced;
+	r->avg_fwd = r->has_avg ? g->afwd : NULL;
+	r->avg_bwd = r->has_avg ? g->abwd : NULL;
+	r->has_changed = g->sub_counted;
+	r->changed = g->count;
 	r->has_gray = g->sub_gray;
 	r->gray_prev = g->gray[0];
-	r->gray_cur = g->gray[1];
+	r->gray_cur = g->sub_gray_host ? g->gray[1] : NULL;
 	return true;
 }
 void sc_gpu_commit(struct sc_gpu *g, bool was_new)
@@ -978,7 +1043,7 @@ int main(void)
 			snprintf(want, sizeof(want), "motion detail %lldx%lld", grids[c], grids[c]);
 			CHECK(strstr(g_all_log, want) != NULL && g_created_grid == (uint32_t)grids[c],
 			      "uses %s (flow texture %ux%u)", want, g_ow, g_oh);
-			CHECK(strstr(g_all_log, "Flow prep avg") != NULL, "log reports flow prep time");
+			CHECK(strstr(g_all_log, "CPU work per frame avg") != NULL, "log reports CPU work time");
 		}
 		CHECK(draws[1] == draws[0] && draws[2] == draws[0] && outw[1] == outw[0] && outw[2] == outw[0],
 		      "same decisions and output at every grid (%d/%d/%d generated)", draws[0], draws[1], draws[2]);
@@ -993,6 +1058,74 @@ int main(void)
 			      strstr(g_all_log, "motion detail 4x4") != NULL,
 		      "falls back to 4x4 with a warning, smoothing keeps working (%d generated)", g_interp_draws);
 		g_mock_finest = 1;
+		g_set_grid = 4;
+	}
+
+	{
+		/* 1.7: repeat detection and flow averaging on the GPU must decide exactly like the
+		 * CPU did: same repeats, fills, scene cuts and whole-frame blends, line for line */
+		printf("\n[motion checks on the GPU vs the CPU]\n");
+		const long long grids[2] = {4, 1};
+		for (int c = 0; c < 2; c++) {
+			static char logs[2][1 << 16];
+			int draws[2];
+			for (int m = 0; m < 2; m++) {
+				g_mock_checks = m == 1;
+				g_set_grid = grids[c];
+				g_gpu_counts = g_gpu_averages = 0;
+				g_noisy_period = 10;
+				g_cut_content = 43 * 8;
+				g_all_log[0] = 0;
+				struct scenario se = {"game 43 fps -> 60, scene cut + fast-motion garbage", 43, 60, 16, 1, -1,
+						      -1, 600};
+				run(&se, &iw, &ow);
+				draws[m] = g_interp_draws;
+				/* keep the decision lines, without the timing numbers */
+				logs[m][0] = 0;
+				for (const char *p = g_all_log; *p;) {
+					const char *e = strchr(p, '\n');
+					size_t n = e ? (size_t)(e - p) : strlen(p);
+					char line[1024];
+					snprintf(line, sizeof(line), "%.*s", (int)(n < 1023 ? n : 1023), p);
+					if (strstr(line, "Last 10 s") || strstr(line, "Repeated frames") ||
+					    strstr(line, "scene cut")) {
+						char *t = strstr(line, " GPU wait");
+						if (t)
+							*t = 0;
+						strncat(logs[m], line, sizeof(logs[m]) - strlen(logs[m]) - 2);
+						strcat(logs[m], "\n");
+					}
+					p += n + (e ? 1 : 0);
+				}
+				if (m == 1) {
+					CHECK(strstr(g_all_log, "Motion checks: on the GPU") != NULL && g_gpu_counts > 500,
+					      "%lldx%lld: repeat detection runs on the GPU (%d counts)", grids[c], grids[c],
+					      g_gpu_counts);
+					if (grids[c] == 1)
+						CHECK(g_gpu_averages > 300, "1x1: flow averaged on the GPU (%d pairs)",
+						      g_gpu_averages);
+				} else {
+					CHECK(strstr(g_all_log, "Motion checks: on the CPU") != NULL &&
+						      strstr(g_all_log, "Motion checks stay on the CPU") != NULL,
+					      "%lldx%lld: CPU fallback is logged", grids[c], grids[c]);
+				}
+			}
+			CHECK(logs[0][0] && strcmp(logs[0], logs[1]) == 0 && draws[0] == draws[1],
+			      "%lldx%lld: GPU checks give the same decisions as the CPU (%d / %d generated)", grids[c],
+			      grids[c], draws[0], draws[1]);
+		}
+		/* GPU checks with the CPU-copy flow path (no CUDA texture sharing) */
+		g_mock_checks = true;
+		g_mock_direct = false;
+		g_set_grid = 1;
+		g_all_log[0] = 0;
+		struct scenario sx = {"game 43 fps -> 60, scene cut + garbage, CPU copy", 43, 60, 16, 1, -1, -1, 600};
+		run(&sx, &iw, &ow);
+		CHECK(strstr(g_all_log, "Motion checks: on the GPU") != NULL && g_interp_draws > 100,
+		      "GPU checks also work with the CPU flow copy (%d generated)", g_interp_draws);
+		g_mock_direct = true;
+		g_noisy_period = 0;
+		g_cut_content = -1;
 		g_set_grid = 4;
 	}
 

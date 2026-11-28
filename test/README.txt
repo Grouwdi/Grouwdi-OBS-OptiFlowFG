@@ -5,7 +5,7 @@ Capture Smoother filter:
   gcc -O2 -I../src -I$L -I/tmp/gen harness.c ../src/capture-smoother-filter.c ../src/sc-core.c stubs2.c \
       $L/util/bmem.c $L/util/dstr.c $L/util/utf8.c -lm -lpthread -o csh && ./csh
 Motion Smoother filter (mock NVIDIA GPU):
-  gcc -O2 -DSC_TEST_HARNESS -I../src -I$L -I/tmp/gen motion_harness.c ../src/motion-smoother-filter.c \
+  gcc -O2 -DSC_TEST_HARNESS -I../src -I../src/kernels -I$L -I/tmp/gen motion_harness.c ../src/motion-smoother-filter.c \
       ../src/sc-timing.c ../src/sc-flowmath.c ../src/sc-png.c stubs2.c $L/util/bmem.c $L/util/dstr.c $L/util/utf8.c \
       -lm -lpthread -o mh && ./mh
 Retiming engine against reference vectors:
@@ -16,3 +16,7 @@ Longer fill runs ("Fill up to" setting):
 PNG writer (sample frames): round-trip checked against OpenCV during development.
 Flow math:
   gcc -O2 -I../src flowmath_test.c ../src/sc-flowmath.c -lm -o ft && ./ft
+GPU motion-check kernels (their math, run on the CPU, must match sc-flowmath.c exactly):
+  gcc -O2 -I../src -I../src/kernels kernels_test.c ../src/sc-flowmath.c -lm -o kt && ./kt
+  The kernels themselves (src/kernels/sc-kernels.cu) are built to PTX with
+  src/kernels/gen-ptx.sh (clang with the NVPTX target, no CUDA toolkit) into src/sc-kernels-ptx.h.
