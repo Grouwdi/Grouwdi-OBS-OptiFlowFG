@@ -80,7 +80,7 @@ All examples were captured with version 1.1.
 |---|---|
 | **Fill up to 3 or 4 repeats in a row** | Longer stutters and games running as low as 12 FPS can now be filled (needs more video delay) |
 | **Motion detail setting** (Standard, Fine, Finest) | Finer motion maps for cleaner edges around small and fast-moving things, on RTX 30 series and newer |
-| **Motion fallback** | Lightsaber trails, sparks and other untrackable spots get a soft blend instead of tearing |
+| **Motion fallback** | Spots that can't be tracked, like glowing trails, sparks, particle effects and fast-moving effects, get a soft blend instead of tearing |
 | **Whole-frame blend for chaotic moments** | Very fast camera swings and scene-cut moments with unreliable motion are shown as a soft blend instead of a torn frame |
 | **Vector cleanup** | Removes stray wrong motion vectors that caused small warps and wobbles |
 | **Flow goes straight to the shader** | The motion used to build frames is handed over on the GPU instead of making a round trip through the CPU |
@@ -276,8 +276,8 @@ GPU. On by default.
 
 ### Fall back where motion can't be tracked
 **What it's for:** preventing torn frames.
-**How it works:** some motion can't be tracked: glowing motion-blur trails such as a
-lightsaber swing, sparks, things with no texture, and very fast camera swings. The plugin
+**How it works:** some motion can't be tracked: glowing or motion-blurred trails, sparks and
+particle effects, things with no texture, and very fast camera swings. The plugin
 checks the motion forward and back, and compares the two motion-shifted frames. Where they
 disagree, it shows a soft blend of the two real frames in that spot. When a whole frame
 pair's motion is far less reliable than usual for the game you're playing, the whole frame
@@ -287,8 +287,8 @@ the edge of the screen is taken from the one real frame that has it. On by defau
 ### Occlusion-aware blending (experimental)
 Where a moving object hides or uncovers the background, part of a generated pixel exists in
 only one of the two real frames. This leans on the frame that actually shows it. In testing
-it didn't fix lightsaber tearing (the motion fallback is what handles that), so it's off by
-default.
+it didn't fix tearing on glowing trails (the motion fallback is what handles that), so it's
+off by default.
 
 ### HUD protection
 **What it's for:** keeping your HUD, crosshair and overlays sharp.
@@ -336,7 +336,7 @@ unchanged.
 Optical flow guesses motion from two pictures, so it has a hard time with things that
 appear, vanish or glow:
 
-- Fire, sparks and shield effects can break up slightly in generated frames.
+- Fire, sparks, explosions and other glowing effects can break up slightly in generated frames.
 - On the very fastest camera pans, the background can warp a little at the screen edges.
 - Rarely, a full-screen effect at extreme speed produces a rough frame.
 
