@@ -50,6 +50,7 @@ struct sc_gpu_result {
 	bool has_gray;            /* gray_prev valid (only when requested in submit) */
 	const uint8_t *gray_prev; /* reference frame's gray image */
 	double wait_ms;           /* time spent waiting for the GPU in collect */
+	const uint8_t *cost;      /* NVIDIA's matching cost for fwd, one byte per vector (pitch ow), or NULL */
 	bool was_ready;           /* the work had already finished when collect was called */
 };
 

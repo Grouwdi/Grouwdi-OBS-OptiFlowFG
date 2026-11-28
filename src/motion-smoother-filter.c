@@ -97,6 +97,9 @@
 
 struct slot {
 	gs_texrender_t *tr;
+#ifdef FG_DEV_TOOLS
+	uint8_t *dev_cost; /* NVIDIA's matching cost for this pair (ow x oh), for sample sets */
+#endif
 	gs_texture_t *r01, *r10; /* raw NVIDIA flow (RG16), from the GPU directly or uploaded */
 	gs_texture_t *f01, *f10; /* flow from the previous new frame to this one (UV units, cleaned) */
 	int64_t id;              /* tick it first appeared */
@@ -189,6 +192,11 @@ struct msm {
 	double render_sum, render_max; /* the whole filter, per frame */
 	uint32_t n_ready, n_collect;   /* how often the GPU work was already done when asked for */
 	bool flush_on;                 /* dev builds alternate this per log window to compare */
+#ifdef FG_DEV_TOOLS
+	uint64_t cost_hist[256]; /* NVIDIA matching cost, every 4th vector, per log window */
+	uint8_t *sample_cost;    /* cost map of the staged sample */
+	bool sample_has_cost;
+#endif
 	uint32_t run_total[6], run_filled[6]; /* repeat frames by run length 1..4, 5+ (index 5) */
 	double flowcpu_sum, flowcpu_max; /* ms of CPU work on each frame's results (motion checks) */
 	uint32_t flowcpu_n;
@@ -248,6 +256,15 @@ static void free_gpu(struct msm *s)
 	}
 	bfree(s->scratch);
 	bfree(s->prev_gray);
+#ifdef FG_DEV_TOOLS
+	for (int i = 0; i < NSLOTS; i++) {
+		bfree(s->slots[i].dev_cost);
+		s->slots[i].dev_cost = NULL;
+	}
+	bfree(s->sample_cost);
+	s->sample_cost = NULL;
+	s->sample_has_cost = false;
+#endif
 	bfree(s->rawa_fwd);
 	bfree(s->rawa_bwd);
 	for (int i = 0; i < 3; i++) {
@@ -659,6 +676,9 @@ static void sample_jobs_add(long d)
 }
 
 struct sample_job {
+	uint8_t *cost; /* optional: gray cost map as RGBA, cost_w x cost_h */
+	uint32_t cost_w, cost_h;
+	char *cost_path;
 	uint8_t *img[3];
 	uint32_t w, h;
 	size_t linesize;
@@ -672,6 +692,10 @@ static void sample_job_run(struct sample_job *j)
 	bool ok = true;
 	for (int i = 0; i < 3; i++)
 		ok = sc_png_write_rgb(j->path[i], j->img[i], j->w, j->h, j->linesize) && ok;
+	if (j->cost && j->cost_path)
+		ok = sc_png_write_rgb(j->cost_path, j->cost, j->cost_w, j->cost_h, (size_t)j->cost_w * 4) && ok;
+	bfree(j->cost);
+	bfree(j->cost_path);
 	ok = os_quick_write_utf8_file(j->info_path, j->info.array, j->info.len, false) && ok;
 	if (!ok)
 		obs_log(LOG_WARNING, "could not write sample frames to %s", j->info_path);
@@ -733,6 +757,21 @@ static void finish_sample(struct msm *s)
 		dstr_printf(&name, "samples/%s/set%02d_%s.png", s->sample_stamp, s->sample_set, names[i]);
 		j->path[i] = obs_module_config_path(name.array);
 	}
+#ifdef FG_DEV_TOOLS
+	if (s->sample_has_cost && s->sample_cost) { /* brighter = NVIDIA found a worse match there */
+		const size_t n = (size_t)s->ow * s->oh;
+		j->cost = bmalloc(n * 4);
+		for (size_t i = 0; i < n; i++) {
+			const uint8_t v = s->sample_cost[i];
+			j->cost[i * 4] = j->cost[i * 4 + 1] = j->cost[i * 4 + 2] = v;
+			j->cost[i * 4 + 3] = 255;
+		}
+		j->cost_w = s->ow;
+		j->cost_h = s->oh;
+		dstr_printf(&name, "samples/%s/set%02d_4-cost.png", s->sample_stamp, s->sample_set);
+		j->cost_path = obs_module_config_path(name.array);
+	}
+#endif
 	dstr_printf(&name, "samples/%s/set%02d_info.txt", s->sample_stamp, s->sample_set);
 	j->info_path = obs_module_config_path(name.array);
 	dstr_free(&name);
@@ -822,7 +861,7 @@ static void sample_tick(struct msm *s)
 /* right after a generated frame is drawn: if it has more motion than this window's best so
  * far, copy it and its two real frames (a GPU copy; nothing is read back yet) */
 static void maybe_stage_sample(struct msm *s, gs_texture_t *t0, gs_texture_t *t1, double alpha, int mode,
-			       float motion, float cons, float frame_bad)
+			       float motion, float cons, float frame_bad, const uint8_t *cost)
 {
 	if (!s->sample_active || alpha < 0.25 || alpha > 0.75 || motion <= s->sample_best)
 		return;
@@ -836,6 +875,16 @@ static void maybe_stage_sample(struct msm *s, gs_texture_t *t0, gs_texture_t *t1
 	}
 	for (int i = 0; i < 3; i++)
 		gs_stage_texture(s->stage[i], src[i]);
+#ifdef FG_DEV_TOOLS
+	s->sample_has_cost = cost != NULL;
+	if (cost) {
+		if (!s->sample_cost)
+			s->sample_cost = bmalloc((size_t)s->ow * s->oh);
+		memcpy(s->sample_cost, cost, (size_t)s->ow * s->oh);
+	}
+#else
+	UNUSED_PARAMETER(cost);
+#endif
 	s->sample_staged = true;
 	s->sample_best = motion;
 	s->sample_cons = cons;
@@ -981,7 +1030,13 @@ static void render_output(struct msm *s, const struct sct_decision *d, gs_textur
 		s->have_output = true;
 		if (interp)
 			maybe_stage_sample(s, t0, t1, alpha, (int)d->mode, sb->motion, sb->cons,
-					   s->fallback_on ? sb->frame_bad : 0.0f);
+					   s->fallback_on ? sb->frame_bad : 0.0f,
+#ifdef FG_DEV_TOOLS
+					   sb->dev_cost
+#else
+					   NULL
+#endif
+			);
 	}
 	gs_blend_state_pop();
 }
@@ -1048,6 +1103,32 @@ static void log_stats(struct msm *s, uint64_t now)
 	s->flush_on = !s->flush_on;
 	if (s->gpu)
 		sc_gpu_set_flush(s->gpu, s->flush_on);
+	{
+		uint64_t total = 0, acc = 0, sum = 0;
+		int p50 = -1, p90 = -1, p99 = -1;
+		for (int i = 0; i < 256; i++) {
+			total += s->cost_hist[i];
+			sum += s->cost_hist[i] * (uint64_t)i;
+		}
+		for (int i = 0; i < 256 && total; i++) {
+			acc += s->cost_hist[i];
+			if (p50 < 0 && acc * 2 >= total)
+				p50 = i;
+			if (p90 < 0 && acc * 10 >= total * 9)
+				p90 = i;
+			if (p99 < 0 && acc * 100 >= total * 99)
+				p99 = i;
+		}
+		if (total)
+			obs_log(LOG_INFO,
+				"[%s] NVIDIA matching cost (0-255, lower = better): average %.1f, half below %d, 90%% below %d, "
+				"99%% below %d.",
+				obs_source_get_name(s->context), (double)sum / (double)total, p50, p90, p99);
+		else
+			obs_log(LOG_INFO, "[%s] NVIDIA matching cost: not available on this GPU/driver.",
+				obs_source_get_name(s->context));
+		memset(s->cost_hist, 0, sizeof(s->cost_hist));
+	}
 #endif
 	s->submit_sum = s->submit_max = s->render_sum = s->render_max = 0;
 	s->n_ready = s->n_collect = 0;
@@ -1102,6 +1183,16 @@ static bool collect_pending(struct msm *s)
 	sl->cons = 1.0f;
 	sl->frame_bad = 0.0f;
 
+#ifdef FG_DEV_TOOLS
+	if (is_new && r.has_flow && r.cost) {
+		const size_t n = (size_t)r.ow * r.oh;
+		if (!sl->dev_cost)
+			sl->dev_cost = bmalloc(n);
+		memcpy(sl->dev_cost, r.cost, n);
+		for (size_t i = 0; i < n; i += 4)
+			s->cost_hist[r.cost[i]]++;
+	}
+#endif
 	if (is_new && r.has_flow) {
 		/* motion analysis runs on its own fixed-size grid (see init_gpu); the full-detail
 		 * flow is only used for building the frames */

@@ -131,6 +131,11 @@ struct sc_gpu {
 	int n_flow_targets;
 	NvOFGPUBufferHandle in[2];            /* two input slots, CUarray */
 	NvOFGPUBufferHandle out_fwd, out_bwd; /* CUdeviceptr */
+	/* NVIDIA's own matching cost per vector (8-bit, lower = better match); optional */
+	bool want_cost, cost;
+	NvOFGPUBufferHandle cost_fwd, cost_bwd;
+	uint32_t cost_stride;
+	uint8_t *h_cost;
 	NV_OF_CUDA_BUFFER_STRIDE_INFO out_stride;
 
 	tcuStreamQuery *cuStreamQuery; /* optional */
@@ -318,6 +323,12 @@ static void free_flow(struct sc_gpu *g)
 		g->of.nvOFDestroyGPUBufferCuda(g->out_fwd);
 	if (g->out_bwd)
 		g->of.nvOFDestroyGPUBufferCuda(g->out_bwd);
+	if (g->cost_fwd)
+		g->of.nvOFDestroyGPUBufferCuda(g->cost_fwd);
+	if (g->cost_bwd)
+		g->of.nvOFDestroyGPUBufferCuda(g->cost_bwd);
+	g->cost_fwd = g->cost_bwd = NULL;
+	g->cost = false;
 	for (int i = 0; i < 2; i++)
 		if (g->in[i])
 			g->of.nvOFDestroyGPUBufferCuda(g->in[i]);
@@ -373,7 +384,7 @@ static bool init_flow(struct sc_gpu *g, enum sc_gpu_quality q)
 	ip.perfLevel = q == SC_GPU_FAST ? NV_OF_PERF_LEVEL_FAST
 					: (q == SC_GPU_SLOW ? NV_OF_PERF_LEVEL_SLOW : NV_OF_PERF_LEVEL_MEDIUM);
 	ip.enableExternalHints = NV_OF_FALSE;
-	ip.enableOutputCost = NV_OF_FALSE;
+	ip.enableOutputCost = g->want_cost ? NV_OF_TRUE : NV_OF_FALSE;
 	ip.hPrivData = NULL;
 	ip.disparityRange = NV_OF_STEREO_DISPARITY_RANGE_UNDEFINED;
 	ip.enableRoi = NV_OF_FALSE;
@@ -408,6 +419,23 @@ static bool init_flow(struct sc_gpu *g, enum sc_gpu_quality q)
 		set_err(g, "unexpected flow buffer pitch %u", g->out_stride.strideInfo[0].strideXInBytes);
 		return false;
 	}
+	if (g->want_cost) {
+		NV_OF_CUDA_BUFFER_STRIDE_INFO cs;
+		d.bufferUsage = NV_OF_BUFFER_USAGE_COST;
+		d.bufferFormat = NV_OF_BUFFER_FORMAT_UINT8;
+		if (!of_ok(g, g->of.nvOFCreateGPUBufferCuda(g->hof, &d, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &g->cost_fwd),
+			   "cost buffer") ||
+		    !of_ok(g, g->of.nvOFCreateGPUBufferCuda(g->hof, &d, NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR, &g->cost_bwd),
+			   "cost buffer") ||
+		    !of_ok(g, g->of.nvOFGPUBufferGetStrideInfo(g->cost_fwd, &cs), "cost stride info"))
+			return false;
+		g->cost_stride = cs.strideInfo[0].strideXInBytes;
+		if (g->cost_stride < g->ow) {
+			set_err(g, "unexpected cost buffer pitch %u", g->cost_stride);
+			return false;
+		}
+		g->cost = true;
+	}
 	return true;
 }
 
@@ -418,6 +446,11 @@ static bool alloc_host(struct sc_gpu *g)
 	if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, SC_THUMB_W * SC_THUMB_H, 0), "host alloc"))
 		return false;
 	g->h_thumb = p;
+	if (g->cost) {
+		if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, (size_t)g->ow * g->oh, 0), "host alloc"))
+			return false;
+		g->h_cost = p;
+	}
 	if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, flow, 0), "host alloc"))
 		return false;
 	g->h_fwd = p;
@@ -476,7 +509,17 @@ struct sc_gpu *sc_gpu_create(void *d3d11_device, void *gray_tex, void *thumb_tex
 	    !cu_ok(g, g->cu.cuGraphicsD3D11RegisterResource(&g->res[1], thumb_tex, CU_GRAPHICS_REGISTER_FLAGS_NONE),
 		   "register thumbnail texture"))
 		goto done;
+#ifdef FG_DEV_TOOLS
+	g->want_cost = true; /* development builds collect NVIDIA's matching cost for tuning */
+#endif
 	bool flow_ok = init_flow(g, q);
+	if (!flow_ok && g->want_cost) {
+		/* this GPU or driver has no 8-bit cost output: carry on without it */
+		free_flow(g);
+		g->err[0] = 0;
+		g->want_cost = false;
+		flow_ok = init_flow(g, q);
+	}
 	if (!flow_ok && g->grid != 4) {
 		/* the driver listed the finer grid but refused it: fall back to 4x4 */
 		free_flow(g);
@@ -672,6 +715,10 @@ void sc_gpu_destroy(struct sc_gpu *g)
 				g->of.nvOFDestroyGPUBufferCuda(g->out_fwd);
 			if (g->out_bwd)
 				g->of.nvOFDestroyGPUBufferCuda(g->out_bwd);
+			if (g->cost_fwd)
+				g->of.nvOFDestroyGPUBufferCuda(g->cost_fwd);
+			if (g->cost_bwd)
+				g->of.nvOFDestroyGPUBufferCuda(g->cost_bwd);
 			for (int i = 0; i < 2; i++)
 				if (g->in[i])
 					g->of.nvOFDestroyGPUBufferCuda(g->in[i]);
@@ -683,6 +730,8 @@ void sc_gpu_destroy(struct sc_gpu *g)
 		unregister_flow_targets(g);
 		if (g->h_thumb)
 			g->cu.cuMemFreeHost(g->h_thumb);
+		if (g->h_cost)
+			g->cu.cuMemFreeHost(g->h_cost);
 		if (g->h_fwd)
 			g->cu.cuMemFreeHost(g->h_fwd);
 		if (g->h_bwd)
@@ -841,11 +890,13 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 		in.inputFrame = g->in[g->ref];
 		in.referenceFrame = g->in[g->cur];
 		out.outputBuffer = g->out_fwd;
+		out.outputCostBuffer = g->cost ? g->cost_fwd : NULL;
 		if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (forward)"))
 			goto done;
 		in.inputFrame = g->in[g->cur];
 		in.referenceFrame = g->in[g->ref];
 		out.outputBuffer = g->out_bwd;
+		out.outputCostBuffer = g->cost ? g->cost_bwd : NULL;
 		if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (backward)"))
 			goto done;
 
@@ -877,6 +928,19 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 				goto done;
 		}
 
+		if (g->cost && g->h_cost) {
+			memset(&c, 0, sizeof(c));
+			c.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+			c.srcDevice = g->of.nvOFGPUBufferGetCUdeviceptr(g->cost_fwd);
+			c.srcPitch = g->cost_stride;
+			c.dstMemoryType = CU_MEMORYTYPE_HOST;
+			c.dstHost = g->h_cost;
+			c.dstPitch = g->ow;
+			c.WidthInBytes = g->ow;
+			c.Height = g->oh;
+			if (!copy2d(g, &c, "copy cost"))
+				goto done;
+		}
 		const size_t pitch = g->out_stride.strideInfo[0].strideXInBytes;
 		NvOFGPUBufferHandle outs[2] = {g->out_fwd, g->out_bwd};
 		/* the motion checks only need the flow averaged to their grid: do that on the GPU
@@ -952,6 +1016,7 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 
 	r->wait_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
 	r->was_ready = g->sub_ready;
+	r->cost = g->sub_flow && g->cost ? g->h_cost : NULL;
 	r->thumb = g->h_thumb;
 	r->has_flow = g->sub_flow;
 	r->fwd = g->sub_flow && g->sub_full_flow ? g->h_fwd : NULL;
