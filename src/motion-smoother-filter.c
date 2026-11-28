@@ -70,8 +70,14 @@
  * recent normal (fast camera swings beyond what the flow engine can track) is shown as a
  * blend. Relative to recent frames, so it adapts to each game. */
 #define RELIABILITY_HIST 31
-#define RELIABILITY_FULL 0.50 /* at or below 50% of normal: blend the whole frame */
-#define RELIABILITY_NONE 0.80 /* at or above 80% of normal: no change */
+/* Whole-frame blend: only for fast camera motion whose flow agrees poorly with the recent
+ * normal. Tuned on 60 sample sets (Star Wars Jedi: Survivor): torn fast swings sat at
+ * 68..89% of normal with motion 64..113; combat effects also dip to 75..90% but with little
+ * motion and look fine, so they are left alone. */
+#define RELIABILITY_FULL 0.78  /* at or below 78% of normal: blend the whole frame */
+#define RELIABILITY_NONE 0.90  /* at or above 90% of normal: no change */
+#define FAST_MOTION_NONE 45.0  /* average motion (flow px at 1280 wide) below this: no blend */
+#define FAST_MOTION_FULL 60.0  /* at or above this: full blend allowed */
 
 #define NSLOTS 16
 /* Repeat detection on the full flow-resolution gray image. A true repeat (card or
@@ -1030,7 +1036,8 @@ static bool collect_pending(struct msm *s)
 			a_ow = s->owa;
 			a_oh = s->oha;
 		}
-		if (s->sample_active) /* how much is moving: picks the most useful sample frames */
+		/* how much is moving: gates the whole-frame blend and picks sample frames */
+		if (s->fallback_on || s->sample_active)
 			sl->motion = (float)sfm_mean_motion(a_fwd, a_pitch, a_ow, a_oh);
 		float sign = s->calib.sign ? (float)s->calib.sign : 1.0f;
 		double tol = 1.0 * (double)s->fw / SFM_ENGINE_WIDTH;
@@ -1075,7 +1082,10 @@ static bool collect_pending(struct msm *s)
 						double rel = cons / normal;
 						double t = (RELIABILITY_NONE - rel) / (RELIABILITY_NONE - RELIABILITY_FULL);
 						t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
-						sl->frame_bad = (float)(t * t * (3.0 - 2.0 * t));
+						double m = (double)sl->motion * 1280.0 / (double)s->fw;
+						double g = (m - FAST_MOTION_NONE) / (FAST_MOTION_FULL - FAST_MOTION_NONE);
+						g = g < 0.0 ? 0.0 : (g > 1.0 ? 1.0 : g);
+						sl->frame_bad = (float)(t * t * (3.0 - 2.0 * t) * g * g * (3.0 - 2.0 * g));
 					}
 				}
 				s->rel_hist[s->rel_pos] = (float)cons;

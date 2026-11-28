@@ -472,12 +472,23 @@ static void fill_raw(uint8_t *raw, double px)
 		memcpy(raw + i * 4 + 2, &vy, 2);
 	}
 }
+static int g_noisy_small; /* noise of a few pixels: low agreement with little motion (effects) */
 static void fill_noise(uint8_t *raw)
 {
 	for (int i = 0; i < (int)(g_ow * g_oh); i++) {
 		int16_t vx = (int16_t)((rand() % 200 - 100) * 32), vy = (int16_t)((rand() % 100 - 50) * 32);
 		memcpy(raw + i * 4, &vx, 2);
 		memcpy(raw + i * 4 + 2, &vy, 2);
+	}
+}
+/* small: up to +-8 px (effects with little motion); otherwise x3, like a very fast camera swing */
+static void scale_noise(uint8_t *raw)
+{
+	for (int i = 0; i < (int)(g_ow * g_oh) * 2; i++) {
+		int16_t v;
+		memcpy(&v, raw + i * 2, 2);
+		v = g_noisy_small ? (int16_t)(v % 256) : (int16_t)(v * 3);
+		memcpy(raw + i * 2, &v, 2);
 	}
 }
 static void fill_gray(uint8_t *g, double pos, int content)
@@ -565,8 +576,10 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 				size_t half = (size_t)g_ow * 4 * (g_oh / 2);
 				uint8_t *tmp = malloc((size_t)g_ow * 4 * g_oh);
 				fill_noise(tmp);
+				scale_noise(tmp);
 				memcpy(g->fwd, tmp, half);
 				fill_noise(tmp);
+				scale_noise(tmp);
 				memcpy(g->bwd, tmp, half);
 				free(tmp);
 				g_noisy_pairs++;
@@ -898,6 +911,25 @@ int main(void)
 		      "garbage pairs are blended, not taken for scene cuts (%u blended frames from %d bad pairs, %u "
 		      "cuts)",
 		      blended, g_noisy_pairs, cuts);
+		/* same bad agreement, but little motion (like combat effects): left alone */
+		g_noisy_small = 1;
+		g_noisy_pairs = 0;
+		g_all_log[0] = 0;
+		blended = cuts = 0;
+		struct scenario ss = {"game 43 fps -> 60, every 10th pair small noise", 43, 60, 22, 1, -1, -1, 600};
+		run(&ss, &iw, &ow);
+		for (p = g_all_log; (p = strstr(p, "Last ")) != NULL; p++) {
+			unsigned c = 0, b = 0;
+			const char *q = strstr(p, "smoothed");
+			if (q && (q = strstr(q, "avoid ghosting), ")) != NULL &&
+			    sscanf(q, "avoid ghosting), %u scene cuts, %u blended", &c, &b) == 2) {
+				cuts += c;
+				blended += b;
+			}
+		}
+		CHECK(blended == 0, "low agreement with little motion is not blended (%u blended from %d pairs)",
+		      blended, g_noisy_pairs);
+		g_noisy_small = 0;
 		g_noisy_period = 0;
 	}
 
