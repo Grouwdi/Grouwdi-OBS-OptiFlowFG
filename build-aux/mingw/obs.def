@@ -8,6 +8,7 @@ dstr_catf
 dstr_copy
 dstr_ncat
 dstr_printf
+dstr_replace
 dstr_vprintf
 gs_blend_function
 gs_blend_state_pop

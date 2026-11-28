@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-FrameGen - Motion Smoother filter (Windows, NVIDIA).
+ * Grouwdi-OBS-OptiFlowFG - Motion Smoother filter (Windows, NVIDIA).
  *
  * Re-times camera motion so it advances evenly, and builds the in-between
  * frames with GPU optical flow. Fixes repeated frames, short steps and long
@@ -276,15 +276,43 @@ static void reset_pipeline(struct msm *s)
  * The flow direction sign is a property of NVIDIA's optical flow output on this PC,
  * not of the game, so it is saved once and reused (all filters, all scenes). */
 
-static int load_saved_sign(void)
+static void save_sign(int sign);
+
+/* The plugin was called Grouwdi-OBS-FrameGen up to 1.0, so its settings folder had that
+ * name. A calibration saved there is picked up once and saved under the new name. */
+#define OLD_CONFIG_DIR "/Grouwdi-OBS-FrameGen/"
+
+static int read_sign(const char *path)
 {
 	int sign = 0;
-	char *path = obs_module_config_path(CALIB_FILE);
 	obs_data_t *d = path ? obs_data_create_from_json_file(path) : NULL;
 	if (d) {
 		long long v = obs_data_get_int(d, "flow_sign");
 		sign = (v == 1 || v == -1) ? (int)v : 0;
 		obs_data_release(d);
+	}
+	return sign;
+}
+
+static int load_saved_sign(void)
+{
+	char *path = obs_module_config_path(CALIB_FILE);
+	int sign = read_sign(path);
+	if (!sign && path) {
+		/* the settings folder is named after the plugin (its DLL) */
+		struct dstr cur = {0}, old = {0};
+		dstr_printf(&cur, "/%s/", PLUGIN_NAME);
+		dstr_copy(&old, path);
+		dstr_replace(&old, cur.array, OLD_CONFIG_DIR);
+		dstr_free(&cur);
+		if (old.array && strcmp(old.array, path) != 0) {
+			sign = read_sign(old.array);
+			if (sign) {
+				obs_log(LOG_INFO, "flow direction calibration carried over from Grouwdi-OBS-FrameGen");
+				save_sign(sign);
+			}
+		}
+		dstr_free(&old);
 	}
 	bfree(path);
 	return sign;
@@ -689,7 +717,7 @@ static void finish_sample(struct msm *s)
 	j->info_path = obs_module_config_path(name.array);
 	dstr_free(&name);
 	dstr_printf(&j->info,
-		    "Grouwdi-OBS-FrameGen %s sample set %d\n"
+		    "Grouwdi-OBS-OptiFlowFG %s sample set %d\n"
 		    "generated frame position between the two real frames: %.3f, motion score %.1f\n"
 		    "motion agreement %.2f (recent normal %.2f), whole-frame blend %.2f\n"
 		    "rule: %s\n"
@@ -1167,7 +1195,7 @@ static void write_trace(struct msm *s)
 	strftime(name, sizeof(name), "trace-%Y%m%d-%H%M%S.csv", &lt);
 #endif
 
-	dstr_printf(&csv, "# Grouwdi-OBS-FrameGen %s trace: source %ux%u, flow %ux%u, delay %d frames, lookahead %d\n",
+	dstr_printf(&csv, "# Grouwdi-OBS-OptiFlowFG %s trace: source %ux%u, flow %ux%u, delay %d frames, lookahead %d\n",
 		    PLUGIN_VERSION, s->cx, s->cy, s->fw, s->fh, s->delay_frames, s->eng.lookahead);
 	dstr_cat(&csv, "tick,new,gx,gy,conf,cut,kind,a,b,alpha,mode,changed_pixels\n");
 	for (int i = 0; i < s->trace_n; i++) {

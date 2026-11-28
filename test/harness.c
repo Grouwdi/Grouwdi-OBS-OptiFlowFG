@@ -13,7 +13,7 @@
 #include "sc-core.h"
 
 /* ---------------- stubs ---------------- */
-const char *PLUGIN_NAME = "Grouwdi-OBS-FrameGen";
+const char *PLUGIN_NAME = "Grouwdi-OBS-OptiFlowFG";
 const char *PLUGIN_VERSION = "test";
 static uint64_t g_now;
 static uint64_t g_interval = 16666667; /* 60 fps */

@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-FrameGen - retiming engine (no OBS or GPU dependencies).
+ * Grouwdi-OBS-OptiFlowFG - retiming engine (no OBS or GPU dependencies).
  *
  * Fed once per OBS render tick with: was this a new frame, and how far did the
  * camera move since the previous new frame. For output tick k (= newest - lookahead)

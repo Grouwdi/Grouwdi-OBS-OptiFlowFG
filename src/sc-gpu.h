@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-FrameGen - NVIDIA optical flow on OBS's Direct3D 11 device (Windows).
+ * Grouwdi-OBS-OptiFlowFG - NVIDIA optical flow on OBS's Direct3D 11 device (Windows).
  *
  * Loads nvcuda.dll and nvofapi64.dll at runtime (both ship with the NVIDIA
  * display driver), shares two OBS render targets with CUDA, and computes

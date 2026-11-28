@@ -1,5 +1,5 @@
-; Grouwdi-OBS-FrameGen installer (NSIS 3, Unicode)
-; Installs the plugin into C:\ProgramData\obs-studio\plugins\Grouwdi-OBS-FrameGen,
+; Grouwdi-OBS-OptiFlowFG installer (NSIS 3, Unicode)
+; Installs the plugin into C:\ProgramData\obs-studio\plugins\Grouwdi-OBS-OptiFlowFG,
 ; the per-machine plugin folder OBS Studio 28 and newer loads plugins from.
 ; Build: makensis -DSTAGE=<folder with the plugin files> -DOUTFILE=<setup.exe> installer.nsi
 
@@ -8,7 +8,7 @@ Unicode true
 !include "LogicLib.nsh"
 !include "x64.nsh"
 
-!define PRODUCT     "Grouwdi-OBS-FrameGen"
+!define PRODUCT     "Grouwdi-OBS-OptiFlowFG"
 !define VERSION     "1.0"
 !define PUBLISHER   "Grouwdi"
 !define UNINST_KEY  "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT}"
@@ -82,8 +82,9 @@ Section "Plugin" SecMain
   SectionIn RO
   Call WaitForObs
 
-  ; Earlier builds used the folder names "capture-smoother" (test builds) and
-  ; "Grouwdi-OBS-CaptureSmoother" (1.0 under its previous name) with the same filter IDs;
+  ; Earlier builds used the folder names "capture-smoother" (test builds),
+  ; "Grouwdi-OBS-CaptureSmoother" and "Grouwdi-OBS-FrameGen" (1.0 under the previous
+  ; names) with the same filter IDs;
   ; OBS cannot load two of them, so the old ones are removed. Settings live in the scene
   ; files and are kept.
   ${If} ${FileExists} "$APPDATA\obs-studio\plugins\capture-smoother\*.*"
@@ -95,6 +96,11 @@ Section "Plugin" SecMain
     RMDir /r "$APPDATA\obs-studio\plugins\Grouwdi-OBS-CaptureSmoother"
   ${EndIf}
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Grouwdi-OBS-CaptureSmoother"
+  ${If} ${FileExists} "$APPDATA\obs-studio\plugins\Grouwdi-OBS-FrameGen\*.*"
+    DetailPrint "Removing Grouwdi-OBS-FrameGen (this plugin's previous name)"
+    RMDir /r "$APPDATA\obs-studio\plugins\Grouwdi-OBS-FrameGen"
+  ${EndIf}
+  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Grouwdi-OBS-FrameGen"
 
   ; replace any previous version of this plugin cleanly
   RMDir /r "$INSTDIR\bin"

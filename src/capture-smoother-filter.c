@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-FrameGen - "Capture Smoother": OBS async video filter for
+ * Grouwdi-OBS-OptiFlowFG - "Capture Smoother": OBS async video filter for
  * capture-card sources.
  *
  *   - Measures the real frame rate the capture card delivers vs. OBS's FPS.

@@ -1,4 +1,4 @@
-# Grouwdi-OBS-FrameGen
+# Grouwdi-OBS-OptiFlowFG
 
 **Smoother 60 FPS streams from a capture card, using NVIDIA's hardware optical flow.**
 
@@ -7,7 +7,7 @@ hand the capture card a new picture in time, some of those 60 frames are the sam
 shown twice. Viewers still get 60 frames a second, but the motion pauses for an instant at
 every repeat, and that's the stutter they see.
 
-Grouwdi-OBS-FrameGen finds those repeated frames and replaces each one with a real
+Grouwdi-OBS-OptiFlowFG finds those repeated frames and replaces each one with a real
 in-between frame, built from the motion before and after it. Your stream still runs at 60
 FPS, but now every one of those frames moves.
 
@@ -41,8 +41,8 @@ Come hang out with me and my viewers:
 ### 1. Install
 
 1. Close OBS.
-2. Download `Grouwdi-OBS-FrameGen-1.0-Setup.zip` from
-   [Releases](../../releases), extract it, and run `Grouwdi-OBS-FrameGen-1.0-Setup.exe`.
+2. Download `Grouwdi-OBS-OptiFlowFG-1.0-Setup.zip` from
+   [Releases](../../releases), extract it, and run `Grouwdi-OBS-OptiFlowFG-1.0-Setup.exe`.
    Accept the administrator prompt.
    - Windows may show **"Windows protected your PC"** because the installer isn't code-signed.
      Click **More info**, then **Run anyway**.
@@ -225,7 +225,7 @@ motion. See NVIDIA's
 
 ## Reading the OBS log
 
-**Help** > **Log Files** > **View Current Log**, then search for `Grouwdi-OBS-FrameGen`.
+**Help** > **Log Files** > **View Current Log**, then search for `Grouwdi-OBS-OptiFlowFG`.
 
 | Line | Meaning |
 |---|---|
@@ -316,9 +316,9 @@ OBS, so the plugin has less to fill and can polish your stream even further.
 
 ## Uninstall
 
-Windows **Settings > Apps > Installed apps > Grouwdi-OBS-FrameGen > Uninstall**.
+Windows **Settings > Apps > Installed apps > Grouwdi-OBS-OptiFlowFG > Uninstall**.
 The saved calibration is kept in
-`%APPDATA%\obs-studio\plugin_config\Grouwdi-OBS-FrameGen` and can be deleted too.
+`%APPDATA%\obs-studio\plugin_config\Grouwdi-OBS-OptiFlowFG` and can be deleted too.
 
 ---
 

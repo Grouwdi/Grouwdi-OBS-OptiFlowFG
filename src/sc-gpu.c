@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-FrameGen - NVIDIA optical flow on OBS's Direct3D 11 device. See sc-gpu.h.
+ * Grouwdi-OBS-OptiFlowFG - NVIDIA optical flow on OBS's Direct3D 11 device. See sc-gpu.h.
  *
  * CUDA declarations: FFmpeg nv-codec-headers (third_party/ffnvcodec), the same
  * ones OBS's own NVENC plugin uses. Optical flow: NVIDIA Optical Flow API 2.0

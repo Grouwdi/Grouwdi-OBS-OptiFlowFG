@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-FrameGen - minimal PNG writer for diagnostic sample frames.
+ * Grouwdi-OBS-OptiFlowFG - minimal PNG writer for diagnostic sample frames.
  *
  * Writes 8-bit RGB PNGs with stored (uncompressed) deflate blocks: no zlib
  * dependency, every viewer opens them. Only used for the "Save sample frames"

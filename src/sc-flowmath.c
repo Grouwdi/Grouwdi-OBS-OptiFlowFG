@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-FrameGen - CPU-side math on optical flow results. See sc-flowmath.h.
+ * Grouwdi-OBS-OptiFlowFG - CPU-side math on optical flow results. See sc-flowmath.h.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by

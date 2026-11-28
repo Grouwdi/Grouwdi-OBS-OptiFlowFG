@@ -75,7 +75,7 @@ static int g_nshown;
 static int g_interp_draws, g_interp_bad_flow;
 
 /* ================= OBS / graphics stubs ================= */
-const char *PLUGIN_NAME = "Grouwdi-OBS-FrameGen";
+const char *PLUGIN_NAME = "Grouwdi-OBS-OptiFlowFG";
 const char *PLUGIN_VERSION = "test";
 static char g_last_log[2048];
 static char g_all_log[1 << 16]; /* every log line since the last reset */
@@ -285,6 +285,8 @@ void gs_draw_sprite(gs_texture_t *tex, uint32_t flip, uint32_t w, uint32_t h)
 static bool g_cal_exists;
 static long long g_cal_sign, g_cal_pending;
 static int g_cal_saves;
+static long long g_old_cal_sign; /* calibration saved under the old name (Grouwdi-OBS-FrameGen) */
+static bool g_reading_old;
 static long long g_set_delay = 4;
 static long long g_set_ghost = 1;
 static long long g_set_fill = 2;
@@ -303,7 +305,7 @@ long long obs_data_get_int(obs_data_t *d, const char *n)
 	if (!strcmp(n, "flow_width"))
 		return 1280;
 	if (!strcmp(n, "flow_sign"))
-		return g_cal_sign;
+		return g_reading_old ? g_old_cal_sign : g_cal_sign;
 	return SC_GPU_MEDIUM;
 }
 void obs_data_set_default_int(obs_data_t *d, const char *n, long long v) { (void)d; (void)n; (void)v; }
@@ -348,8 +350,15 @@ obs_property_t *obs_properties_add_button(obs_properties_t *p, const char *n, co
 /* saved calibration file (calibration.json) */
 static struct { int dummy; } g_cal_data;
 obs_data_t *obs_data_create(void) { return (obs_data_t *)&g_cal_data; }
-obs_data_t *obs_data_create_from_json_file(const char *p) { (void)p; return g_cal_exists ? (obs_data_t *)&g_cal_data : NULL; }
-void obs_data_release(obs_data_t *d) { (void)d; }
+obs_data_t *obs_data_create_from_json_file(const char *p)
+{
+	if (p && strstr(p, "/Grouwdi-OBS-FrameGen/")) {
+		g_reading_old = g_old_cal_sign != 0;
+		return g_reading_old ? (obs_data_t *)&g_cal_data : NULL;
+	}
+	return g_cal_exists ? (obs_data_t *)&g_cal_data : NULL;
+}
+void obs_data_release(obs_data_t *d) { (void)d; g_reading_old = false; }
 void obs_data_set_int(obs_data_t *d, const char *n, long long v) { (void)d; if (!strcmp(n, "flow_sign")) g_cal_pending = v; }
 bool obs_data_save_json_safe(obs_data_t *d, const char *f, const char *t, const char *b)
 {
@@ -1059,6 +1068,28 @@ int main(void)
 		      "falls back to 4x4 with a warning, smoothing keeps working (%d generated)", g_interp_draws);
 		g_mock_finest = 1;
 		g_set_grid = 4;
+	}
+
+	{
+		/* renamed from Grouwdi-OBS-FrameGen: a calibration saved under the old name is
+		 * picked up and saved under the new one, so it doesn't have to be redone */
+		printf("\n[rename: calibration carried over]\n");
+		g_cfg_prefix = "/cfg/Grouwdi-OBS-OptiFlowFG/";
+		g_old_cal_sign = g_nvidia_sign; /* the right sign for this mock GPU */
+		g_cal_saves = 0;
+		g_all_log[0] = 0;
+		struct scenario so = {"game 43 fps -> 60, old settings folder only", 43, 60, 3, 1, -1, -1, 600};
+		run(&so, &iw, &ow);
+		CHECK(strstr(g_all_log, "carried over from Grouwdi-OBS-FrameGen") != NULL && g_cal_sign == g_nvidia_sign &&
+			      g_cal_saves >= 1,
+		      "old calibration carried over and saved under the new name (sign %lld, %d saves)", g_cal_sign,
+		      g_cal_saves);
+		g_old_cal_sign = 0;
+		g_cal_saves = 0;
+		g_all_log[0] = 0;
+		run(&so, &iw, &ow);
+		CHECK(strstr(g_all_log, "carried over") == NULL, "nothing carried over when there is no old file");
+		g_cfg_prefix = "";
 	}
 
 	{

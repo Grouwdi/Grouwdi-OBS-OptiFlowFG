@@ -1,4 +1,4 @@
-// Grouwdi-OBS-FrameGen - GPU shaders.
+// Grouwdi-OBS-OptiFlowFG - GPU shaders.
 //
 // Interp: renders the frame "alpha" of the way from image0 to image1 using
 // forward flow (flow01) and backward flow (flow10) in UV units, with the same

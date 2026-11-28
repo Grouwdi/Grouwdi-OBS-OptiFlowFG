@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-FrameGen - small CUDA kernels that keep the motion checks on the GPU.
+ * Grouwdi-OBS-OptiFlowFG - small CUDA kernels that keep the motion checks on the GPU.
  *
  * Built to PTX text with clang (no CUDA toolkit needed) by gen-ptx.sh, then embedded
  * in the plugin as sc-kernels-ptx.h. The NVIDIA driver compiles the PTX for the GPU

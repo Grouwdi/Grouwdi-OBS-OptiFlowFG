@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Windows release of Grouwdi-OBS-FrameGen on Linux with MinGW-w64:
+# Builds the Windows release of Grouwdi-OBS-OptiFlowFG on Linux with MinGW-w64:
 # the plugin DLL, the manual-install zip, and (if makensis is installed) the installer.
 #
 # Needs: x86_64-w64-mingw32-gcc / -dlltool / -windres / -strip, zip, and optionally

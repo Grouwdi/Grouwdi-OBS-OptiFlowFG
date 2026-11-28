@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-FrameGen - core logic with no OBS dependencies (unit-testable).
+ * Grouwdi-OBS-OptiFlowFG - core logic with no OBS dependencies (unit-testable).
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by

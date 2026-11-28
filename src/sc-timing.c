@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-FrameGen - retiming engine. See sc-timing.h.
+ * Grouwdi-OBS-OptiFlowFG - retiming engine. See sc-timing.h.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by

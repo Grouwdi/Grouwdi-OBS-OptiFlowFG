@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-FrameGen - per-thread bodies of the GPU kernels, shared with the CPU test
+ * Grouwdi-OBS-OptiFlowFG - per-thread bodies of the GPU kernels, shared with the CPU test
  * (test/kernels_test.c) so the GPU math can be checked against sc-flowmath.c on any PC.
  *
  * This program is free software; you can redistribute it and/or modify

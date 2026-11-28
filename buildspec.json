@@ -33,11 +33,11 @@
     },
     "platformConfig": {
         "macos": {
-            "bundleId": "com.grouwdi.obs-framegen"
+            "bundleId": "com.grouwdi.obs-optiflowfg"
         }
     },
-    "name": "Grouwdi-OBS-FrameGen",
-    "displayName": "Grouwdi OBS FrameGen",
+    "name": "Grouwdi-OBS-OptiFlowFG",
+    "displayName": "Grouwdi OBS OptiFlowFG",
     "version": "1.0.0",
     "versionLabel": "1.0",
     "author": "Grouwdi",
