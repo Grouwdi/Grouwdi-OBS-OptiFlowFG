@@ -153,6 +153,7 @@ static unsigned count_in(const char *log, const char *key)
  *  ticks at 60/s; the filter is called on a tick only when a new card frame is due
  */
 static int g_out_repeats; /* outputs that look identical to the previous output */
+static int g_drop_every;  /* > 0: the card loses every Nth frame (a gap in its timestamps) */
 static void run(const char *name, double content_rate, double card_rate, int seconds, bool repair,
 		enum video_format fmt, int *outputs, int *inputs)
 {
@@ -176,6 +177,10 @@ static void run(const char *name, double content_rate, double card_rate, int sec
 		double tick_time = t / 60.0;
 		if (card_time > tick_time + 1e-9)
 			continue; /* OBS has no new frame: re-shows the old one, filter not called */
+		if (g_drop_every > 0 && next_card % g_drop_every == g_drop_every - 1) {
+			next_card++; /* this frame never reaches OBS */
+			continue;
+		}
 		uint64_t ts = 5000000000ULL + (uint64_t)(card_time * 1e9);
 		int content = (int)floor(card_time * content_rate + 1e-9);
 		struct obs_source_frame *f = make_frame(content_pos(content, card_time), ts, fmt);
@@ -229,6 +234,17 @@ int main(void)
 	CHECK(strstr(g_last_log, "card delivered 59.000 fps") != NULL, "card rate measured as 59.000");
 	CHECK(strstr(g_last_log, "Match OBS FPS") != NULL, "hint says match OBS FPS");
 	CHECK(count_in(g_last_log, "Repeated content from card: ") == 0, "no content repeats");
+
+	printf("== 3b. card at 60 loses frames (gaps), OBS 60\n");
+	g_drop_every = 60;
+	run("card-gaps", 60, 60, 21, false, VIDEO_FORMAT_NV12, &out, &in);
+	g_drop_every = 0;
+	unsigned gp = count_in(g_last_log, "Gaps in card timestamps: ");
+	unsigned rs2 = count_in(g_last_log, "re-showed an old frame: ");
+	CHECK(gp >= 9 && gp <= 11, "about 10 card timestamp gaps per 10 s (got %u)", gp);
+	CHECK(rs2 >= 9 && rs2 <= 11, "about 10 OBS re-shows per 10 s (got %u)", rs2);
+	CHECK(strstr(g_last_log, "Match OBS FPS") == NULL, "hint does not say to change OBS FPS");
+	CHECK(strstr(g_last_log, "missing from the card's stream") != NULL, "hint says frames are missing");
 
 	printf("== 4. repair on: game 59, card 60\n");
 	run("repair", 59, 60, 21, true, VIDEO_FORMAT_NV12, &out, &in);

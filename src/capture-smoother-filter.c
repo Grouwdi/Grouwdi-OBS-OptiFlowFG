@@ -229,7 +229,14 @@ static void finish_window(struct smoother *s, uint64_t now)
 		dstr_cat(&msg, "\nHint: the repeats are already in the signal from the card. "
 			       "The cause is upstream (game frame rate vs. the capture output on the gaming PC).");
 	} else if (s->win_obs_reshows >= 3) {
-		if (card_fps > 0.0 && card_fps < obs_fps - 0.005)
+		/* lost frames also pull the measured card rate down, so check the gaps first: a card that
+		 * loses frames is not a slow card, and matching OBS FPS to it would make things worse */
+		if (s->win_card_gaps >= 3 && s->win_card_gaps * 2 >= s->win_obs_reshows)
+			dstr_cat(&msg, "\nHint: frames are missing from the card's stream (gaps in its timestamps), "
+				       "so OBS re-shows the last one. The card is not slow, so don't change OBS FPS. "
+				       "Buffering on the capture source usually prevents this, and Motion Smoother "
+				       "fills these repeats either way.");
+		else if (card_fps > 0.0 && card_fps < obs_fps - 0.005)
 			dstr_catf(&msg,
 				  "\nHint: the card is slower than OBS (%.3f vs %.3f), so OBS re-shows frames. "
 				  "Match OBS FPS to the card's rate.",
