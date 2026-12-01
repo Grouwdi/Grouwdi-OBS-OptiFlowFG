@@ -498,9 +498,40 @@ OBS, so the plugin has less to fill and can polish your stream even further.
 | Check | Where | Why it helps |
 |---|---|---|
 | **Use an OBS projector instead of Windows display cloning** | On the gaming PC: set Windows to **Extend** your displays (not Duplicate), capture the game in OBS there, and open a **Fullscreen Projector** on the display that feeds the capture card | Cloning ties the capture card's output to your main monitor's timing, which adds repeats. A projector sends the capture card its own steady signal. |
-| **Turn on Buffering on the capture card source** | OBS PC: capture card source **Properties** > **Buffering: Enable** | Smooths out uneven frame delivery from the card, so OBS doesn't miss frames and re-show old ones |
+| **Test Buffering on the capture card source, on and off** | OBS PC: capture card source **Properties** > **Buffering** | On smooths out the card's frame timing, but delays the card's audio. See [Capture card Buffering](#capture-card-buffering-test-it-both-ways) |
 | **Set OBS to High priority** | OBS **Settings** > **Advanced** > **Process Priority: High** (on each PC running OBS) | Keeps Windows from starving OBS of CPU time while a game or other apps are busy |
 | **Hardware-accelerated GPU scheduling on** | OBS PC: Windows **Settings > System > Display > Graphics** | NVIDIA notes optical flow through CUDA runs slower with it off (see [Requirements](#requirements)) |
+
+### Capture card Buffering: test it both ways
+
+OBS's **Buffering** option on the capture card source evens out the card's frame timing,
+but it also holds back the card's audio. If you listen to your game through OBS on the
+streaming PC (audio monitoring), you'll hear that delay while you play.
+
+So test both. Here's one 12-minute round of each on the setup this plugin was built on
+(AVerMedia GC573, RTX 4070 Ti, same game, all streams live):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/buffering-on-vs-off-dark.png">
+  <img alt="Bar chart: with Buffering on, 1 gap in the capture card's frame timing and 151 repeated frames filled by the plugin; with Buffering off, 570 gaps and 762 repeated frames filled. OBS held 60 FPS in both." src="docs/images/buffering-on-vs-off-light.png">
+</picture>
+
+| | Buffering on | Buffering off |
+|---|---|---|
+| Game audio heard through OBS | Lags behind the picture | Much closer to the picture |
+| Gaps in the card's frame timing | 1 | 570 |
+| Repeated frames the plugin filled | 151 | 762 (every one) |
+| OBS frame rate | 60 FPS | 60 FPS |
+
+With Buffering off, the plugin did about five times the work and still filled every
+repeated frame, so the stream stayed at a smooth 60 FPS. The trade-off is that about 2 in
+every 100 frames were generated instead of real, which is where the
+[known limits](#known-limits) can show.
+
+| If… | Use |
+|---|---|
+| You hear game audio through OBS and the delay bothers you | **Buffering off**: the plugin covers the gaps |
+| You don't listen through OBS, or the delay doesn't bother you | **Buffering on**: more real frames, less for the plugin to fill |
 
 ### More notes
 
