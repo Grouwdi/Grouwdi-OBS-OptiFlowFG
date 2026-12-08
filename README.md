@@ -43,8 +43,7 @@ in-between frame takes its place, so the motion keeps going.
 
 ![Real frame, in-between frame and next real frame, without and with the plugin](docs/images/before-after-running.jpg)
 
-<details>
-<summary>More examples: lightsaber, lightning</summary>
+### More examples
 
 Running with the lightsaber:
 
@@ -57,8 +56,6 @@ Fighting next to a lightning effect:
 ![Lightning example, without and with the plugin](docs/images/before-after-lightning.gif)
 
 ![Lightning example as still frames](docs/images/before-after-lightning.jpg)
-
-</details>
 
 ### 20 minutes on a live stream
 
