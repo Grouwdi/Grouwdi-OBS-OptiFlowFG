@@ -518,11 +518,16 @@ OBS, so the plugin has less to fill and can polish your stream even further.
 | Check | Where | Why it helps |
 |---|---|---|
 | **Use an OBS projector instead of Windows display cloning** | On the gaming PC: set Windows to **Extend** your displays (not Duplicate), capture the game in OBS there, and open a **Fullscreen Projector** on the display that feeds the capture card | Cloning ties the capture card's output to your main monitor's timing, which adds repeats. A projector sends the capture card its own steady signal. |
-| **Test Buffering on the capture card source, on and off** | OBS PC: capture card source **Properties** > **Buffering** | On smooths out the card's frame timing, but delays the card's audio. See [Capture card Buffering](#capture-card-buffering-test-it-both-ways) |
+| **Test Buffering on the capture card source, on and off** | OBS PC: capture card source **Properties** > **Buffering** | On smooths out the card's frame timing, but **can delay the card's audio or put it out of sync with the picture**. Worth trying, but check your audio when you turn it on. See [Capture card Buffering](#capture-card-buffering-test-it-both-ways) |
 | **Set OBS to High priority** | OBS **Settings** > **Advanced** > **Process Priority: High** (on each PC running OBS) | Keeps Windows from starving OBS of CPU time while a game or other apps are busy |
 | **Hardware-accelerated GPU scheduling on** | OBS PC: Windows **Settings > System > Display > Graphics** | NVIDIA notes optical flow through CUDA runs slower with it off (see [Requirements](#requirements)) |
 
 ### Capture card Buffering: test it both ways
+
+> [!WARNING]
+> Turning on **Buffering** can make the capture card's audio **delayed or out of sync** with
+> the picture. It's worth trying, but when you enable it, check that your game audio still
+> lines up with the video, both in what you hear and on your stream or a test recording.
 
 OBS's **Buffering** option on the capture card source evens out the card's frame timing,
 but it also holds back the card's audio. If you listen to your game through OBS on the
