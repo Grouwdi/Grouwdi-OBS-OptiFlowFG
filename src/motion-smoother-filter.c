@@ -39,6 +39,7 @@
 #include "plugin-support.h"
 #include "sc-flowmath.h"
 #include "sc-gpu.h"
+#include "sc-live.h"
 #include "sc-png.h"
 #include "sc-timing.h"
 
@@ -1034,6 +1035,7 @@ static void render_output(struct msm *s, const struct sct_decision *d, gs_textur
 			while (gs_effect_loop(s->effect, "Interp"))
 				gs_draw_sprite(t0, 0, s->cx, s->cy);
 			s->n_interp++;
+			sc_live_generated(s, os_gettime_ns());
 			if (d->mode == SCT_MODE_PAN)
 				s->n_pan++;
 			else if (d->mode == SCT_MODE_CADENCE)
@@ -1340,6 +1342,7 @@ static bool collect_pending(struct msm *s)
 	} else {
 		s->n_repeat++;
 	}
+	sc_live_frame(s, is_new, os_gettime_ns());
 	sc_gpu_commit(s->gpu, is_new);
 	sct_push(&s->eng, s->pending_tick, is_new, gx, gy, conf, cut);
 	if (s->tracing && s->trace_n < TRACE_TICKS) {
@@ -1675,6 +1678,7 @@ static void *msm_create(obs_data_t *settings, obs_source_t *context)
 static void msm_destroy(void *data)
 {
 	struct msm *s = data;
+	sc_live_release(s);
 #ifdef FG_DEV_TOOLS
 	/* let any sample frames still being written finish (a fraction of a second; at most 5 s) */
 	for (int i = 0; i < 500 && g_sample_jobs > 0; i++)

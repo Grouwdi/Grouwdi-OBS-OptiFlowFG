@@ -9,12 +9,15 @@
 #include <obs-module.h>
 #include <plugin-support.h>
 
+#include "sc-live.h"
+
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
 extern struct obs_source_info capture_smoother_filter;
 #ifdef _WIN32
 extern struct obs_source_info motion_smoother_filter;
+extern struct obs_source_info game_fps_source;
 #endif
 
 MODULE_EXPORT const char *obs_module_description(void)
@@ -24,9 +27,11 @@ MODULE_EXPORT const char *obs_module_description(void)
 
 bool obs_module_load(void)
 {
+	sc_live_init();
 	obs_register_source(&capture_smoother_filter);
 #ifdef _WIN32
 	obs_register_source(&motion_smoother_filter);
+	obs_register_source(&game_fps_source);
 #endif
 	obs_log(LOG_INFO, "loaded (version %s)", PLUGIN_VERSION);
 	return true;
@@ -34,5 +39,6 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+	sc_live_free();
 	obs_log(LOG_INFO, "unloaded");
 }

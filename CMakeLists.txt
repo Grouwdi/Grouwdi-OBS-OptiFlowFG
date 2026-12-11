@@ -37,10 +37,11 @@ endif()
 target_sources(
   ${CMAKE_PROJECT_NAME}
   PRIVATE src/plugin-main.c src/capture-smoother-filter.c src/sc-core.c src/sc-timing.c src/sc-flowmath.c
+          src/sc-live.c
 )
 
 if(OS_WINDOWS)
-  target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/motion-smoother-filter.c src/sc-gpu.c src/sc-png.c)
+  target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/motion-smoother-filter.c src/sc-gpu.c src/sc-png.c src/game-fps-source.c)
   target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE third_party/cuda-shim third_party/ffnvcodec third_party/nvof)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE dxguid advapi32)
 endif()
