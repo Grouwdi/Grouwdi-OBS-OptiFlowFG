@@ -434,6 +434,8 @@ static bool create_flow_textures(struct msm *s);
 static int cmp_float(const void *a, const void *b);
 static void prep_flow(struct msm *s, gs_texture_t *raw, gs_texture_t *dst);
 
+static bool od_has_room(const struct msm *s, int depth);
+
 static bool init_gpu(struct msm *s)
 {
 	char err[256] = {0};
@@ -522,9 +524,16 @@ static bool init_gpu(struct msm *s)
 		obs_log(LOG_WARNING, "[%s] This NVIDIA driver can't queue GPU work 2 frames ahead; using 1.",
 			obs_source_get_name(s->context));
 	/* motion only when needed: Fill missing frames only never uses the motion of a new
-	 * frame that follows another new frame */
-	s->od = s->od_setting && s->fill_only && sc_gpu_od_enable(s->gpu, true);
-	if (s->od_setting && s->fill_only && !s->od)
+	 * frame that follows another new frame. It takes one more frame of delay, so it's only
+	 * used when the delay has room for it: 'Fill up to' never fills less because of it. */
+	const bool od_room = od_has_room(s, s->depth);
+	s->od = s->od_setting && s->fill_only && od_room && sc_gpu_od_enable(s->gpu, true);
+	if (s->od_setting && s->fill_only && !od_room)
+		obs_log(LOG_INFO,
+			"[%s] Measuring motion on every frame: measuring it only when needed takes one more frame of "
+			"video delay. Raise the delay to %d to use it.",
+			obs_source_get_name(s->context), s->fill_setting + s->depth + 1);
+	else if (s->od_setting && s->fill_only && !s->od)
 		obs_log(LOG_WARNING, "[%s] This NVIDIA driver can't measure motion only when needed; measuring every frame.",
 			obs_source_get_name(s->context));
 	s->lag = s->depth + (s->od ? 1 : 0);
@@ -615,6 +624,12 @@ static int find_slot(struct msm *s, int64_t id)
 		if (s->slots[i].used && s->slots[i].id == id)
 			return i;
 	return -1;
+}
+
+/* measuring motion only when needed adds a frame of delay: only when 'Fill up to' still fits */
+static bool od_has_room(const struct msm *s, int depth)
+{
+	return s->delay_frames - (depth + 1) >= s->fill_setting;
 }
 
 static void pq_pop(struct msm *s)
@@ -1837,7 +1852,7 @@ static void msm_update(void *data, obs_data_t *settings)
 	/* the engine sees delay - depth ticks ahead (results arrive depth ticks late), so it can
 	 * bridge a gap of at most that; init_gpu repeats this once the depth in use is known */
 	{
-		int lag = s->depth_setting + (s->od_setting && s->fill_only ? 1 : 0);
+		int lag = s->depth_setting + (s->od_setting && s->fill_only && od_has_room(s, s->depth_setting) ? 1 : 0);
 		s->fill_repeats = s->fill_setting < s->delay_frames - lag ? s->fill_setting : s->delay_frames - lag;
 	}
 	if (s->fill_repeats < 1)

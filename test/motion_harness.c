@@ -297,13 +297,14 @@ static long long g_set_ahead = 1;
 /* MH_OD=1: motion only when needed (Fill missing frames only); one more tick of delay keeps
  * the engine's view the same */
 static bool g_set_od = false;
+static bool g_od_raw_delay = false; /* test the delay exactly as set (no automatic +1) */
 long long obs_data_get_int(obs_data_t *d, const char *n)
 {
 	(void)d;
 	if (!strcmp(n, "ghost_vs_smooth"))
 		return g_set_ghost;
 	if (!strcmp(n, "delay_frames"))
-		return g_set_delay + g_set_ahead - 1 + (g_set_od && g_set_ghost == 3 ? 1 : 0);
+		return g_set_delay + g_set_ahead - 1 + (g_set_od && g_set_ghost == 3 && !g_od_raw_delay ? 1 : 0);
 	if (!strcmp(n, "gpu_frames_ahead"))
 		return g_set_ahead;
 	if (!strcmp(n, "fill_max_repeats"))
@@ -1197,6 +1198,42 @@ int main(void)
 	}
 
 	{
+		/* Motion only when needed costs a frame of delay: with the default delay it must not
+		 * make 'Fill up to' fill less; it switches on once the delay has room */
+		printf("\n[motion only when needed: only with room in the delay]\n");
+		bool save_od = g_set_od;
+		g_set_od = true;
+		g_od_raw_delay = true;
+		g_set_ghost = 3;
+		g_set_fill = 2;
+		struct scenario so = {"game 50 fps -> 60, fill only, default delay", 50, 60, 15, 1, -1, -1, 600};
+		for (int c = 0; c < 2; c++) {
+			g_set_delay = c == 0 ? 3 : 4; /* the default, then one more */
+			g_all_log[0] = 0;
+			g_od_copies = g_od_flows = g_od_slot_clash = 0;
+			run(&so, &iw, &ow);
+			int repeats = 0;
+			for (int i = 1; i < g_nshown; i++)
+				if (g_truth_at[i] == g_truth_at[i - 1])
+					repeats++;
+			bool filled = g_interp_draws >= repeats * 9 / 10;
+			if (c == 0)
+				CHECK(g_od_copies == 0 && strstr(g_all_log, "Measuring motion on every frame") != NULL && filled,
+				      "delay %lld: measures every frame, says how to turn it on, fills everything (%d of %d)",
+				      g_set_delay + g_set_ahead - 1, g_interp_draws, repeats);
+			else
+				CHECK(g_od_copies > 0 && g_od_flows > 0 && g_od_flows * 4 < g_od_copies && filled,
+				      "delay %lld: motion only when needed (%d of %d frames), fills everything (%d of %d)",
+				      g_set_delay + g_set_ahead - 1, g_od_flows, g_od_copies, g_interp_draws, repeats);
+		}
+		g_set_od = save_od;
+		g_od_raw_delay = false;
+		g_set_ghost = 1;
+		g_set_delay = 4;
+		g_set_fill = 2;
+	}
+
+	{
 		/* "Save sample frames" (dev): one press = 10 sets, one per second, in one folder;
 		 * presses during a run are ignored */
 		printf("\n[save sample frames]\n");
@@ -1487,6 +1524,9 @@ int main(void)
 		/* "Fill up to": 15 fps game on a 60 fps card = runs of 3 repeats */
 		printf("\n[fill up to 3 / 4 repeats]\n");
 		g_set_ghost = 3;
+		/* the delays below are what's being tested: no automatic +1 for motion on demand
+		 * (which only switches on when the delay has room, so these checks hold either way) */
+		g_od_raw_delay = true;
 		struct scenario s15 = {"game 15 fps -> 60 (runs of 3 repeats)", 15, 60, 20, 1, -1, -1, 600};
 		int gen[3];
 		const long long fills[3] = {2, 3, 3}, delays[3] = {3, 4, 3};
@@ -1532,6 +1572,7 @@ int main(void)
 		CHECK(gen[2] == 0, "fill up to 3 at delay 3 never half-fills a run (%d generated)", gen[2]);
 		g_set_fill = 2;
 		g_set_ghost = 1;
+		g_od_raw_delay = false;
 		g_set_delay = 4;
 	}
 
