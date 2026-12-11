@@ -54,6 +54,12 @@ struct sc_gpu_result {
 	double wait_ms;           /* time spent waiting for the GPU in collect */
 	const uint8_t *cost;      /* NVIDIA's matching cost for fwd, one byte per vector (pitch ow), or NULL */
 	bool was_ready;           /* the work had already finished when collect was called */
+
+	/* GPU time of this frame's steps, from CUDA timestamps (has_times false if unavailable):
+	 * before the optical flow (waiting for OBS's drawing, copies, change count), the
+	 * optical flow engine itself, and after it (flow into the textures, averaging, copies) */
+	bool has_times;
+	double t_pre_ms, t_engine_ms, t_post_ms;
 };
 
 /* Why sc_gpu_create failed, so the filter can tell the user in plain words. */

@@ -200,6 +200,9 @@ struct msm {
 	uint32_t n_pan, n_cad, n_fill, n_cuts, n_snapped;
 	uint32_t n_frame_bad; /* generated frames shown as a blend because the motion was unreliable */
 	double wait_sum, wait_max;
+	/* per-step GPU time of frames with optical flow (CUDA timestamps) */
+	unsigned n_times;
+	double t_pre_sum, t_pre_max, t_eng_sum, t_eng_max, t_post_sum, t_post_max, t_tot_max;
 	/* where each frame's time goes on OBS's render thread (dev builds log it) */
 	double submit_sum, submit_max; /* queueing the GPU work */
 	double render_sum, render_max; /* the whole filter, per frame */
@@ -514,6 +517,9 @@ static bool init_gpu(struct msm *s)
 	s->wait_sum = s->wait_max = 0;
 	s->flowcpu_sum = s->flowcpu_max = 0;
 	s->flowcpu_n = 0;
+	s->n_times = 0;
+	s->t_pre_sum = s->t_pre_max = s->t_eng_sum = s->t_eng_max = s->t_post_sum = s->t_post_max = 0;
+	s->t_tot_max = 0;
 	s->submit_sum = s->submit_max = s->render_sum = s->render_max = 0;
 	s->n_ready = s->n_collect = 0;
 	s->cons_sum = 0;
@@ -1150,6 +1156,17 @@ static void log_stats(struct msm *s, uint64_t now)
 		s->run_filled[5], s->run_total[1], s->run_total[2], s->run_total[3], s->run_total[4], s->run_total[5]);
 	memset(s->run_total, 0, sizeof(s->run_total));
 	memset(s->run_filled, 0, sizeof(s->run_filled));
+	if (s->n_times) {
+		/* where each frame's GPU time goes: a frame every 16.7 ms needs the total under that */
+		double n = (double)s->n_times;
+		obs_log(LOG_INFO,
+			"[%s] GPU time per frame (%u frames with optical flow): before the optical flow avg %.2f ms "
+			"(max %.2f), optical flow engine avg %.2f ms (max %.2f), after it avg %.2f ms (max %.2f). "
+			"Total avg %.2f ms, max %.2f ms.",
+			obs_source_get_name(s->context), s->n_times, s->t_pre_sum / n, s->t_pre_max, s->t_eng_sum / n,
+			s->t_eng_max, s->t_post_sum / n, s->t_post_max, (s->t_pre_sum + s->t_eng_sum + s->t_post_sum) / n,
+			s->t_tot_max);
+	}
 	dstr_free(&msg);
 #ifdef FG_DEV_TOOLS
 	/* development builds: where the render thread's time went */
@@ -1207,6 +1224,9 @@ static void log_stats(struct msm *s, uint64_t now)
 	s->wait_sum = s->wait_max = 0;
 	s->flowcpu_sum = s->flowcpu_max = 0;
 	s->flowcpu_n = 0;
+	s->n_times = 0;
+	s->t_pre_sum = s->t_pre_max = s->t_eng_sum = s->t_eng_max = s->t_post_sum = s->t_post_max = 0;
+	s->t_tot_max = 0;
 }
 
 static bool collect_pending(struct msm *s)
@@ -1227,6 +1247,21 @@ static bool collect_pending(struct msm *s)
 	s->wait_sum += r.wait_ms;
 	if (r.wait_ms > s->wait_max)
 		s->wait_max = r.wait_ms;
+	if (r.has_times) {
+		double tot = r.t_pre_ms + r.t_engine_ms + r.t_post_ms;
+		s->n_times++;
+		s->t_pre_sum += r.t_pre_ms;
+		s->t_eng_sum += r.t_engine_ms;
+		s->t_post_sum += r.t_post_ms;
+		if (r.t_pre_ms > s->t_pre_max)
+			s->t_pre_max = r.t_pre_ms;
+		if (r.t_engine_ms > s->t_eng_max)
+			s->t_eng_max = r.t_engine_ms;
+		if (r.t_post_ms > s->t_post_max)
+			s->t_post_max = r.t_post_ms;
+		if (tot > s->t_tot_max)
+			s->t_tot_max = tot;
+	}
 	s->n_collect++;
 	if (r.was_ready)
 		s->n_ready++;

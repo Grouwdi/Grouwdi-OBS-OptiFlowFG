@@ -772,6 +772,10 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 	r->has_gray = jb->sub_gray;
 	r->gray_prev = jb->gray[0];
 	r->gray_cur = jb->sub_gray_host ? jb->gray[1] : NULL;
+	r->has_times = jb->sub_flow;
+	r->t_pre_ms = 1.0;
+	r->t_engine_ms = 2.0;
+	r->t_post_ms = 3.0;
 	return true;
 }
 void sc_gpu_commit(struct sc_gpu *g, bool was_new)
@@ -1101,6 +1105,17 @@ int main(void)
 		g_noisy_period = 0;
 	}
 
+	{
+		/* the 10-second log says where each frame's GPU time went (mock: 1 / 2 / 3 ms) */
+		printf("\n[GPU time per step in the log]\n");
+		g_all_log[0] = 0;
+		struct scenario st = {"game 43 fps -> 60, 25 s", 43, 60, 25, 1, -1, -1, 600};
+		run(&st, &iw, &ow);
+		CHECK(strstr(g_all_log, "optical flow engine avg 2.00 ms") != NULL &&
+			      strstr(g_all_log, "before the optical flow avg 1.00 ms") != NULL &&
+			      strstr(g_all_log, "Total avg 6.00 ms") != NULL,
+		      "GPU time per step is logged (before / engine / after / total)");
+	}
 	{
 		/* flow path: straight from NVIDIA's engine into the textures, or the CPU copy */
 		printf("\n[flow path: GPU direct / CPU copy]\n");

@@ -112,12 +112,19 @@ static const struct {
 
 typedef NV_OF_STATUS(NVOFAPI *PFN_NvOFAPICreateInstanceCuda)(uint32_t apiVer, NV_OF_CUDA_API_FUNCTION_LIST *list);
 
+/* not in the ffnvcodec header; standard CUDA driver API */
+typedef CUresult CUDAAPI tcuEventElapsedTime_t(float *ms, CUevent start, CUevent end);
+
+enum { T_START, T_PRE, T_ENGINE, T_END, T_EVENTS };
+
 struct sc_gpu_job {
 	/* pinned host memory for this job's results */
 	uint8_t *h_thumb, *h_fwd, *h_bwd, *h_gray[2], *h_cost;
 	uint8_t *h_ared[2];
 	uint32_t *h_count;
 	CUevent ev; /* recorded after the job's work (NULL: wait for the whole stream) */
+	CUevent t_ev[T_EVENTS]; /* timing events (NULL if unavailable) */
+	bool timed;             /* all timing events were recorded for this job */
 
 	bool submitted, sub_flow, sub_gray;
 	int sub_cur, sub_ref;
@@ -161,6 +168,7 @@ struct sc_gpu {
 	tcuEventSynchronize *cuEventSynchronize;
 	tcuEventQuery *cuEventQuery;
 	tcuEventRecord *cuEventRecord;
+	tcuEventElapsedTime_t *cuEventElapsedTime; /* optional: per-step GPU times */
 	bool flush;                    /* hand each frame's work to the GPU right after queueing it */
 
 	uint32_t fw, fh, ow, oh;
@@ -277,6 +285,7 @@ static bool load_libs(struct sc_gpu *g)
 	g->cuEventSynchronize = (tcuEventSynchronize *)(void *)GetProcAddress(g->cuda_dll, "cuEventSynchronize");
 	g->cuEventQuery = (tcuEventQuery *)(void *)GetProcAddress(g->cuda_dll, "cuEventQuery");
 	g->cuEventRecord = (tcuEventRecord *)(void *)GetProcAddress(g->cuda_dll, "cuEventRecord");
+	g->cuEventElapsedTime = (tcuEventElapsedTime_t *)(void *)GetProcAddress(g->cuda_dll, "cuEventElapsedTime");
 	g->flush = true;
 
 	g->nvof_dll = LoadLibraryW(L"nvofapi64.dll");
@@ -507,6 +516,12 @@ static bool alloc_host(struct sc_gpu *g)
 		if (g->cuEventCreate && g->cuEventDestroy && g->cuEventSynchronize && g->cuEventRecord &&
 		    g->cuEventCreate(&jb->ev, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS)
 			jb->ev = NULL;
+		/* timing events, for the per-step GPU times in the log (optional) */
+		if (jb->ev && g->cuEventElapsedTime) {
+			for (int e = 0; e < T_EVENTS; e++)
+				if (g->cuEventCreate(&jb->t_ev[e], CU_EVENT_DEFAULT) != CUDA_SUCCESS)
+					jb->t_ev[e] = NULL;
+		}
 	}
 	return true;
 }
@@ -814,6 +829,9 @@ void sc_gpu_destroy(struct sc_gpu *g)
 					g->cu.cuMemFreeHost(jb->h_gray[i]);
 			if (jb->ev)
 				g->cuEventDestroy(jb->ev);
+			for (int e = 0; e < T_EVENTS; e++)
+				if (jb->t_ev[e])
+					g->cuEventDestroy(jb->t_ev[e]);
 		}
 		if (g->stream)
 			g->cu.cuStreamDestroy(g->stream);
@@ -869,6 +887,12 @@ bool sc_gpu_set_flow_targets(struct sc_gpu *g, void *const *tex01, void *const *
 	return ok;
 }
 
+static void mark(struct sc_gpu *g, struct sc_gpu_job *jb, int e)
+{
+	if (jb->timed && (!jb->t_ev[e] || g->cuEventRecord(jb->t_ev[e], g->stream) != CUDA_SUCCESS))
+		jb->timed = false;
+}
+
 bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 {
 	CUcontext dummy;
@@ -890,6 +914,8 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 	}
 	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
 		return false;
+	jb->timed = g->cuEventElapsedTime != NULL;
+	mark(g, jb, T_START);
 
 	/* waits on the GPU (not the CPU) for OBS's rendering into the two targets */
 	if (!cu_ok(g, g->cu.cuGraphicsMapResources(2, g->res, g->stream), "map"))
@@ -977,6 +1003,7 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 
 		in.inputFrame = g->in[g->ref];
 		in.referenceFrame = g->in[g->cur];
+		mark(g, jb, T_PRE);
 		out.outputBuffer = g->out_fwd;
 		out.outputCostBuffer = g->cost ? g->cost_fwd : NULL;
 		if (g->both) {
@@ -998,6 +1025,8 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 			if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (backward)"))
 				goto done;
 		}
+
+		mark(g, jb, T_ENGINE);
 
 		/* straight into the filter's raw flow textures, staying on the GPU */
 		if (flow_target >= 0 && flow_target < g->n_flow_targets) {
@@ -1083,6 +1112,10 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 	/* On Windows the CUDA driver collects queued work in a batch and may hold it back until
 	 * the next call that waits for it. A stream query hands the batch to the GPU now, so the
 	 * work runs while OBS finishes this frame instead of when the next frame asks for it. */
+	if (jb->sub_flow)
+		mark(g, jb, T_END);
+	else
+		jb->timed = false;
 	if (jb->ev && !cu_ok(g, g->cuEventRecord(jb->ev, g->stream), "record event"))
 		goto done;
 	if (g->flush && g->cuStreamQuery)
@@ -1150,6 +1183,22 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 	r->has_gray = jb->sub_gray;
 	r->gray_prev = jb->h_gray[0];
 	r->gray_cur = jb->sub_gray_host ? jb->h_gray[1] : NULL;
+	if (jb->timed) {
+		float a = 0, b = 0, c = 0;
+		CUcontext d2;
+		if (cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context")) {
+			bool tok = g->cuEventElapsedTime(&a, jb->t_ev[T_START], jb->t_ev[T_PRE]) == CUDA_SUCCESS &&
+				   g->cuEventElapsedTime(&b, jb->t_ev[T_PRE], jb->t_ev[T_ENGINE]) == CUDA_SUCCESS &&
+				   g->cuEventElapsedTime(&c, jb->t_ev[T_ENGINE], jb->t_ev[T_END]) == CUDA_SUCCESS;
+			g->cu.cuCtxPopCurrent(&d2);
+			if (tok) {
+				r->has_times = true;
+				r->t_pre_ms = a;
+				r->t_engine_ms = b;
+				r->t_post_ms = c;
+			}
+		}
+	}
 	return true;
 }
 
