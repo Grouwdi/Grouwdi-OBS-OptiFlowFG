@@ -9,7 +9,7 @@ Unicode true
 !include "x64.nsh"
 
 !define PRODUCT     "Grouwdi-OBS-OptiFlowFG"
-!define VERSION     "1.2e"
+!define VERSION     "1.2f"
 !define PUBLISHER   "Grouwdi"
 !define UNINST_KEY  "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT}"
 !ifndef STAGE

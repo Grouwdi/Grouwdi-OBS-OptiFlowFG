@@ -68,7 +68,7 @@
  * below Finest at 1280x720 (a few ms per frame), so a high width plus a fine grid can't
  * make OBS drop frames */
 #define MAX_FLOW_VECTORS (1280 * 720)
-#define FLOW_W_MAX 1920 /* widest optical flow resolution offered */
+#define FLOW_W_MAX 2560 /* widest optical flow resolution offered */
 /* Whole-frame fallback: a pair whose forward/backward agreement drops well below the
  * recent normal (fast camera swings beyond what the flow engine can track) is shown as a
  * blend. Relative to recent frames, so it adapts to each game. */
@@ -1642,8 +1642,7 @@ static void msm_update(void *data, obs_data_t *settings)
 	s->quality = (int)obs_data_get_int(settings, S_QUALITY);
 	s->flow_w_setting = (int)obs_data_get_int(settings, S_FLOW_W);
 	if (s->flow_w_setting > FLOW_W_MAX) {
-		/* 2560 was offered up to 1.0: four times the work of 1280, with no visible gain,
-		 * and enough to make OBS lose frames while streaming. Saved settings go to 1280. */
+		/* not offered: fall back to the default */
 		s->flow_w_setting = 1280;
 		obs_data_set_int(settings, S_FLOW_W, 1280);
 	}
@@ -1819,6 +1818,7 @@ static obs_properties_t *msm_properties(void *data)
 	obs_property_list_add_int(p, "960", 960);
 	obs_property_list_add_int(p, obs_module_text("MotionSmoother.FlowWidth.Default"), 1280);
 	obs_property_list_add_int(p, obs_module_text("MotionSmoother.FlowWidth.High"), 1920);
+	obs_property_list_add_int(p, obs_module_text("MotionSmoother.FlowWidth.Full"), 2560);
 	obs_property_set_long_description(p, obs_module_text("MotionSmoother.FlowWidth.Tooltip"));
 
 	p = obs_properties_add_list(props, S_FLOW_GRID, obs_module_text("MotionSmoother.Detail"), OBS_COMBO_TYPE_LIST,
