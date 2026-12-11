@@ -12,6 +12,9 @@ Motion Smoother filter (mock NVIDIA GPU):
   Add -DFG_GPU_CHECKS=1 to test the (off by default) CUDA motion checks instead.
   Run with MH_GPU_AHEAD=2 to repeat every scenario with the GPU working 2 frames ahead
   (the delay is raised by one so the results should match the normal run).
+  Run with MH_OD=1 to repeat them with motion measured only when needed (Fill missing
+  frames only); combine with MH_GPU_AHEAD=2. Run the modes one at a time: the sample-frame
+  test shares /tmp/mh_cfg.
   (Without -DFG_DEV_TOOLS the two sample-tool checks fail: that tool is compiled out.)
 Live frame counts behind the "Game PC FPS" source:
   gcc -O2 -I../src -I$L live_test.c ../src/sc-live.c -lpthread -lm -o lt && ./lt

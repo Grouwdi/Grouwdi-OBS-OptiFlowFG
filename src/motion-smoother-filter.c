@@ -57,6 +57,7 @@
 #define S_RECALIB "recalibrate"
 #define S_SAMPLES "save_samples"
 #define S_GPU_AHEAD "gpu_frames_ahead"
+#define S_ON_DEMAND "motion_on_demand"
 /* Dev tool (builds with FG_DEV_TOOLS only): one press saves SAMPLE_SETS sets, one per
  * SAMPLE_WINDOW_NS, each the generated frame with the most motion in its window. */
 #define SAMPLE_SETS 10
@@ -177,8 +178,18 @@ struct msm {
 	int64_t tick, last_render_tick;
 	/* GPU jobs submitted and not collected yet, oldest first (up to the GPU depth) */
 	int pq_n;
-	int pq_slot[SC_GPU_MAX_DEPTH];
-	int64_t pq_tick[SC_GPU_MAX_DEPTH];
+#define PQ_MAX (SC_GPU_MAX_DEPTH + 2)
+	int pq_slot[PQ_MAX];
+	int64_t pq_tick[PQ_MAX];
+	/* on-demand motion: each queued frame's copy job and decision */
+	int pq_copy[PQ_MAX];
+	bool pq_decided[PQ_MAX], pq_new[PQ_MAX], pq_flow[PQ_MAX];
+	double pq_copy_ms[PQ_MAX];
+	bool od_setting;      /* "measure motion only when needed" asked for */
+	bool od;              /* in use (Fill missing frames only, and the GPU can do it) */
+	int lag;              /* ticks from a frame's capture to its results: depth, +1 on demand */
+	bool od_after_repeat; /* the last decided frame was a repeat */
+	uint32_t n_od_flows;  /* optical flow runs this stats window (on demand) */
 	int depth_setting; /* frames the GPU may work ahead: 1 or 2 */
 	int depth;         /* as in use (2 needs CUDA events from the driver) */
 	uint8_t *prev_gray; /* fw x fh */
@@ -256,12 +267,16 @@ static void set_status(struct msm *s, const char *fmt, ...)
 /* collect and drop every queued GPU job (resets and teardown) */
 static void drain_pending(struct msm *s)
 {
-	while (s->pq_n > 0 && s->gpu) {
+	for (int q = 0; q < s->pq_n && s->gpu; q++) {
 		struct sc_gpu_result r;
-		sc_gpu_collect(s->gpu, &r);
-		s->pq_n--;
+		/* normal: every frame is a job; on demand: only frames whose motion was queued */
+		if (!s->od || s->pq_flow[q])
+			sc_gpu_collect(s->gpu, &r);
 	}
+	if (s->od && s->gpu)
+		sc_gpu_od_reset(s->gpu);
 	s->pq_n = 0;
+	s->od_after_repeat = false;
 }
 
 static void free_gpu(struct msm *s)
@@ -321,7 +336,7 @@ static void reset_pipeline(struct msm *s)
 	s->have_pushed = false;
 	memset(&s->cut, 0, sizeof(s->cut));
 	s->rel_n = s->rel_pos = 0;
-	sct_init(&s->eng, s->delay_frames - (s->depth > 1 ? s->depth : 1));
+	sct_init(&s->eng, s->delay_frames - (s->lag > 1 ? s->lag : 1));
 	s->eng.fill_only = s->fill_only;
 	s->eng.fill_repeats = s->fill_repeats;
 }
@@ -506,7 +521,14 @@ static bool init_gpu(struct msm *s)
 	if (s->depth < s->depth_setting)
 		obs_log(LOG_WARNING, "[%s] This NVIDIA driver can't queue GPU work 2 frames ahead; using 1.",
 			obs_source_get_name(s->context));
-	s->fill_repeats = s->fill_setting < s->delay_frames - s->depth ? s->fill_setting : s->delay_frames - s->depth;
+	/* motion only when needed: Fill missing frames only never uses the motion of a new
+	 * frame that follows another new frame */
+	s->od = s->od_setting && s->fill_only && sc_gpu_od_enable(s->gpu, true);
+	if (s->od_setting && s->fill_only && !s->od)
+		obs_log(LOG_WARNING, "[%s] This NVIDIA driver can't measure motion only when needed; measuring every frame.",
+			obs_source_get_name(s->context));
+	s->lag = s->depth + (s->od ? 1 : 0);
+	s->fill_repeats = s->fill_setting < s->delay_frames - s->lag ? s->fill_setting : s->delay_frames - s->lag;
 	if (s->fill_repeats < 1)
 		s->fill_repeats = 1;
 	reset_pipeline(s);
@@ -518,6 +540,7 @@ static bool init_gpu(struct msm *s)
 	s->flowcpu_sum = s->flowcpu_max = 0;
 	s->flowcpu_n = 0;
 	s->n_times = 0;
+	s->n_od_flows = 0;
 	s->t_pre_sum = s->t_pre_max = s->t_eng_sum = s->t_eng_max = s->t_post_sum = s->t_post_max = 0;
 	s->t_tot_max = 0;
 	s->submit_sum = s->submit_max = s->render_sum = s->render_max = 0;
@@ -530,9 +553,9 @@ static bool init_gpu(struct msm *s)
 
 	obs_log(LOG_INFO,
 		"[%s] GPU optical flow ready: source %ux%u, flow %ux%u, motion detail %ux%u, delay %d frames, fill up "
-		"to %d repeats, GPU works %d frame%s ahead",
+		"to %d repeats, GPU works %d frame%s ahead, motion measured %s",
 		obs_source_get_name(s->context), s->cx, s->cy, fw, fh, s->grid, s->grid, s->delay_frames,
-		s->fill_repeats, s->depth, s->depth > 1 ? "s" : "");
+		s->fill_repeats, s->depth, s->depth > 1 ? "s" : "", s->od ? "only when needed" : "on every frame");
 	obs_log(LOG_INFO,
 		"[%s] Flow path: %s. Motion checks: %s. Vector cleanup %s, motion fallback %s, occlusion blend %s.",
 		obs_source_get_name(s->context),
@@ -564,13 +587,13 @@ static bool init_gpu(struct msm *s)
 	}
 	if (s->fill_repeats < s->fill_setting) {
 		obs_log(LOG_WARNING,
-			"[%s] 'Fill up to' is set to %d repeats, but delay %d frames only allows %d (GPU works %d frame%s "
-			"ahead). Raise the video delay to %d to fill %d.",
-			obs_source_get_name(s->context), s->fill_setting, s->delay_frames, s->fill_repeats, s->depth,
-			s->depth > 1 ? "s" : "", s->fill_setting + s->depth, s->fill_setting);
+			"[%s] 'Fill up to' is set to %d repeats, but delay %d frames only allows %d (results arrive %d "
+			"frames later). Raise the video delay to %d to fill %d.",
+			obs_source_get_name(s->context), s->fill_setting, s->delay_frames, s->fill_repeats, s->lag,
+			s->fill_setting + s->lag, s->fill_setting);
 		if (!warned)
 			set_status(s, "Running, but the video delay is too low for the 'Fill up to' setting: raise the "
-				      "delay (repeats + 1, or + 2 when the GPU works 2 frames ahead) or lower the setting. "
+				      "delay (repeats + 1, + 1 more for each extra frame of GPU queue or for measuring motion only when needed) or lower the setting. "
 				      "Filling fewer repeats until then.");
 		warned = true;
 	}
@@ -592,6 +615,21 @@ static int find_slot(struct msm *s, int64_t id)
 		if (s->slots[i].used && s->slots[i].id == id)
 			return i;
 	return -1;
+}
+
+static void pq_pop(struct msm *s)
+{
+	for (int q = 1; q < s->pq_n; q++) {
+		s->pq_slot[q - 1] = s->pq_slot[q];
+		s->pq_tick[q - 1] = s->pq_tick[q];
+		s->pq_copy[q - 1] = s->pq_copy[q];
+		s->pq_decided[q - 1] = s->pq_decided[q];
+		s->pq_new[q - 1] = s->pq_new[q];
+		s->pq_flow[q - 1] = s->pq_flow[q];
+		s->pq_copy_ms[q - 1] = s->pq_copy_ms[q];
+	}
+	if (s->pq_n > 0)
+		s->pq_n--;
 }
 
 static bool slot_pending(const struct msm *s, int i)
@@ -1156,6 +1194,9 @@ static void log_stats(struct msm *s, uint64_t now)
 		s->run_filled[5], s->run_total[1], s->run_total[2], s->run_total[3], s->run_total[4], s->run_total[5]);
 	memset(s->run_total, 0, sizeof(s->run_total));
 	memset(s->run_filled, 0, sizeof(s->run_filled));
+	if (s->od)
+		obs_log(LOG_INFO, "[%s] Motion measured only when needed: optical flow ran for %u of %u frames.",
+			obs_source_get_name(s->context), s->n_od_flows, s->n_new + s->n_repeat);
 	if (s->n_times) {
 		/* where each frame's GPU time goes: a frame every 16.7 ms needs the total under that */
 		double n = (double)s->n_times;
@@ -1225,64 +1266,71 @@ static void log_stats(struct msm *s, uint64_t now)
 	s->flowcpu_sum = s->flowcpu_max = 0;
 	s->flowcpu_n = 0;
 	s->n_times = 0;
+	s->n_od_flows = 0;
 	s->t_pre_sum = s->t_pre_max = s->t_eng_sum = s->t_eng_max = s->t_post_sum = s->t_post_max = 0;
 	s->t_tot_max = 0;
 }
 
-static bool collect_pending(struct msm *s)
+/* Whether a frame is new (not a repeat of the last one), from the GPU's changed-pixel
+ * count or the frame's gray image; keeps the gray image for the next frame's check. */
+static bool frame_is_new(struct msm *s, bool has_changed, uint32_t gpu_changed, const uint8_t *gray_cur)
 {
-	struct sc_gpu_result r;
-	if (s->pq_n <= 0)
-		return true;
-	const int pending_slot = s->pq_slot[0];
-	const int64_t pending_tick = s->pq_tick[0];
-	for (int q = 1; q < s->pq_n; q++) {
-		s->pq_slot[q - 1] = s->pq_slot[q];
-		s->pq_tick[q - 1] = s->pq_tick[q];
-	}
-	s->pq_n--;
-	if (!sc_gpu_collect(s->gpu, &r))
-		return false;
-
-	s->wait_sum += r.wait_ms;
-	if (r.wait_ms > s->wait_max)
-		s->wait_max = r.wait_ms;
-	if (r.has_times) {
-		double tot = r.t_pre_ms + r.t_engine_ms + r.t_post_ms;
-		s->n_times++;
-		s->t_pre_sum += r.t_pre_ms;
-		s->t_eng_sum += r.t_engine_ms;
-		s->t_post_sum += r.t_post_ms;
-		if (r.t_pre_ms > s->t_pre_max)
-			s->t_pre_max = r.t_pre_ms;
-		if (r.t_engine_ms > s->t_eng_max)
-			s->t_eng_max = r.t_engine_ms;
-		if (r.t_post_ms > s->t_post_max)
-			s->t_post_max = r.t_post_ms;
-		if (tot > s->t_tot_max)
-			s->t_tot_max = tot;
-	}
-	s->n_collect++;
-	if (r.was_ready)
-		s->n_ready++;
-
-	uint64_t cpu_t0 = os_gettime_ns();
 	/* repeat detection: the GPU counts the changed pixels when it can (gpu_checks) */
 	size_t changed = (size_t)s->fw * s->fh; /* nothing to compare with: treat as new */
 	if (s->have_prev_gray) {
-		if (r.has_changed)
-			changed = r.changed;
-		else if (r.gray_cur && !s->gpu_checks)
+		if (has_changed)
+			changed = gpu_changed;
+		else if (gray_cur && !s->gpu_checks)
 			/* the exact count is only needed for the diagnostic trace */
-			changed = sfm_count_changed_limit(r.gray_cur, s->prev_gray, s->fw, s->fw, s->fh, DUP_MIN_DELTA,
+			changed = sfm_count_changed_limit(gray_cur, s->prev_gray, s->fw, s->fw, s->fh, DUP_MIN_DELTA,
 							  s->tracing ? (size_t)-1 : DUP_MIN_PIXELS);
 	}
 	s->last_changed = (uint32_t)changed;
 	bool is_new = changed >= DUP_MIN_PIXELS;
-	if (!s->gpu_checks && r.gray_cur)
-		memcpy(s->prev_gray, r.gray_cur, (size_t)s->fw * s->fh);
+	if (!s->gpu_checks && gray_cur)
+		memcpy(s->prev_gray, gray_cur, (size_t)s->fw * s->fh);
 	s->have_prev_gray = true;
+	return is_new;
+}
 
+static void add_gpu_stats(struct msm *s, const struct sc_gpu_result *r, double copy_ms)
+{
+	s->wait_sum += r->wait_ms;
+	if (r->wait_ms > s->wait_max)
+		s->wait_max = r->wait_ms;
+	if (r->has_times) {
+		double pre = r->t_pre_ms + copy_ms;
+		double tot = pre + r->t_engine_ms + r->t_post_ms;
+		s->n_times++;
+		s->t_pre_sum += pre;
+		s->t_eng_sum += r->t_engine_ms;
+		s->t_post_sum += r->t_post_ms;
+		if (pre > s->t_pre_max)
+			s->t_pre_max = pre;
+		if (r->t_engine_ms > s->t_eng_max)
+			s->t_eng_max = r->t_engine_ms;
+		if (r->t_post_ms > s->t_post_max)
+			s->t_post_max = r->t_post_ms;
+		if (tot > s->t_tot_max)
+			s->t_tot_max = tot;
+	}
+	s->n_collect++;
+	if (r->was_ready)
+		s->n_ready++;
+}
+
+/* Motion analysis of a frame (r: its optical flow results, or NULL when none was made)
+ * and handing it to the timing engine. */
+static void analyze_push(struct msm *s, int pending_slot, int64_t pending_tick, bool is_new,
+			 const struct sc_gpu_result *rp)
+{
+	struct sc_gpu_result none;
+	if (!rp) {
+		memset(&none, 0, sizeof(none));
+		rp = &none;
+	}
+	const struct sc_gpu_result r = *rp;
+	uint64_t cpu_t0 = os_gettime_ns();
 	double gx = 0, gy = 0;
 	bool conf = true, cut = false;
 	struct slot *sl = &s->slots[pending_slot];
@@ -1407,7 +1455,6 @@ static bool collect_pending(struct msm *s)
 		s->n_repeat++;
 	}
 	sc_live_frame(s, is_new, os_gettime_ns());
-	sc_gpu_commit(s->gpu, is_new);
 	sct_push(&s->eng, pending_tick, is_new, gx, gy, conf, cut);
 	if (s->tracing && s->trace_n < TRACE_TICKS) {
 		struct trace_row *row = &s->trace[s->trace_n++];
@@ -1422,6 +1469,74 @@ static bool collect_pending(struct msm *s)
 	}
 	s->have_pushed = true;
 	s->last_pushed = pending_tick;
+}
+
+
+static bool collect_pending(struct msm *s)
+{
+	struct sc_gpu_result r;
+	if (s->pq_n <= 0)
+		return true;
+	const int pending_slot = s->pq_slot[0];
+	const int64_t pending_tick = s->pq_tick[0];
+	pq_pop(s);
+	if (!sc_gpu_collect(s->gpu, &r))
+		return false;
+	add_gpu_stats(s, &r, 0.0);
+	bool is_new = frame_is_new(s, r.has_changed, r.changed, r.gray_cur);
+	sc_gpu_commit(s->gpu, is_new);
+	analyze_push(s, pending_slot, pending_tick, is_new, &r);
+	return true;
+}
+
+/* ---- on-demand motion (Fill missing frames only): see sc_gpu_od_* ---- */
+
+/* the oldest frame is done: collect its optical flow if it had any, analyze, push */
+static bool od_finish(struct msm *s)
+{
+	struct sc_gpu_result r;
+	const int slot = s->pq_slot[0];
+	const int64_t tick = s->pq_tick[0];
+	const bool is_new = s->pq_new[0], had_flow = s->pq_flow[0];
+	const double copy_ms = s->pq_copy_ms[0];
+	pq_pop(s);
+	if (had_flow) {
+		if (!sc_gpu_collect(s->gpu, &r))
+			return false;
+		add_gpu_stats(s, &r, copy_ms);
+		analyze_push(s, slot, tick, is_new, &r);
+	} else {
+		analyze_push(s, slot, tick, is_new, NULL);
+	}
+	return true;
+}
+
+/* last tick's frame: is it new, and does it need motion (a new frame right after repeats)? */
+static bool od_decide(struct msm *s)
+{
+	int q = s->pq_n - 1; /* the newest entry: the frame copied last tick */
+	if (q < 0 || s->pq_decided[q])
+		return true;
+	struct sc_gpu_copy_result c;
+	if (!sc_gpu_od_copy_collect(s->gpu, s->pq_copy[q], &c))
+		return false;
+	s->wait_sum += c.wait_ms;
+	if (c.wait_ms > s->wait_max)
+		s->wait_max = c.wait_ms;
+	bool is_new = frame_is_new(s, c.has_changed, c.changed, c.gray_cur);
+	/* until the flow direction is calibrated, every new frame helps calibrate it */
+	bool need = is_new && (s->od_after_repeat || s->calib.sign == 0);
+	int queued = sc_gpu_od_decide(s->gpu, s->pq_copy[q], is_new, need, s->calib.sign == 0,
+				      s->gpu_direct ? s->pq_slot[q] : -1);
+	if (queued < 0)
+		return false;
+	s->od_after_repeat = !is_new;
+	s->pq_decided[q] = true;
+	s->pq_new[q] = is_new;
+	s->pq_flow[q] = queued == 1;
+	s->pq_copy_ms[q] = c.has_times ? c.t_copy_ms : 0.0;
+	if (queued == 1)
+		s->n_od_flows++;
 	return true;
 }
 
@@ -1539,8 +1654,17 @@ static void msm_render(void *data, gs_effect_t *unused)
 			obs_source_get_name(s->context));
 	}
 
-	/* 1. results from last tick (two ticks ago when the GPU works 2 frames ahead) */
-	if (s->pq_n >= s->depth && !collect_pending(s)) {
+	/* 1. results from last tick (two ticks ago when the GPU works 2 frames ahead; on demand,
+	 * one more: a frame is decided a tick after its copy, then its motion gets 'depth' ticks) */
+	bool gpu_ok = true;
+	if (s->od) {
+		if (s->pq_n >= s->lag)
+			gpu_ok = od_finish(s);
+		gpu_ok = gpu_ok && od_decide(s);
+	} else if (s->pq_n >= s->depth) {
+		gpu_ok = collect_pending(s);
+	}
+	if (!gpu_ok) {
 		set_status(s, "GPU error: %s", sc_gpu_error(s->gpu));
 		obs_log(LOG_ERROR, "[%s] %s", obs_source_get_name(s->context), sc_gpu_error(s->gpu));
 		free_gpu(s);
@@ -1562,7 +1686,14 @@ static void msm_render(void *data, gs_effect_t *unused)
 		draw_gray(s, cur_tex, s->thumb, SC_THUMB_W, SC_THUMB_H);
 		gs_flush();
 		const uint64_t submit_t0 = os_gettime_ns();
-		const bool submitted = sc_gpu_submit(s->gpu, s->calib.sign == 0, s->gpu_direct ? slot : -1);
+		int copy_id = -1;
+		bool submitted;
+		if (s->od) {
+			copy_id = sc_gpu_od_copy(s->gpu, s->calib.sign == 0);
+			submitted = copy_id >= 0;
+		} else {
+			submitted = sc_gpu_submit(s->gpu, s->calib.sign == 0, s->gpu_direct ? slot : -1);
+		}
 		const double submit_ms = (double)(os_gettime_ns() - submit_t0) / 1e6;
 		s->submit_sum += submit_ms;
 		if (submit_ms > s->submit_max)
@@ -1577,6 +1708,11 @@ static void msm_render(void *data, gs_effect_t *unused)
 		}
 		s->pq_slot[s->pq_n] = slot;
 		s->pq_tick[s->pq_n] = s->tick;
+		s->pq_copy[s->pq_n] = copy_id;
+		s->pq_decided[s->pq_n] = !s->od;
+		s->pq_new[s->pq_n] = false;
+		s->pq_flow[s->pq_n] = false;
+		s->pq_copy_ms[s->pq_n] = 0.0;
 		s->pq_n++;
 	}
 
@@ -1697,10 +1833,13 @@ static void msm_update(void *data, obs_data_t *settings)
 	if (s->fill_setting > SCT_FILL_REPEATS_MAX)
 		s->fill_setting = SCT_FILL_REPEATS_MAX;
 	s->depth_setting = obs_data_get_int(settings, S_GPU_AHEAD) >= 2 ? 2 : 1;
+	s->od_setting = obs_data_get_bool(settings, S_ON_DEMAND);
 	/* the engine sees delay - depth ticks ahead (results arrive depth ticks late), so it can
 	 * bridge a gap of at most that; init_gpu repeats this once the depth in use is known */
-	s->fill_repeats = s->fill_setting < s->delay_frames - s->depth_setting ? s->fill_setting
-										: s->delay_frames - s->depth_setting;
+	{
+		int lag = s->depth_setting + (s->od_setting && s->fill_only ? 1 : 0);
+		s->fill_repeats = s->fill_setting < s->delay_frames - lag ? s->fill_setting : s->delay_frames - lag;
+	}
 	if (s->fill_repeats < 1)
 		s->fill_repeats = 1;
 	s->reinit = true;
@@ -1774,6 +1913,7 @@ static void msm_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, S_GHOST, 3);
 	obs_data_set_default_int(settings, S_FILL_MAX, SCT_FILL_REPEATS_DEFAULT);
 	obs_data_set_default_int(settings, S_GPU_AHEAD, 1);
+	obs_data_set_default_bool(settings, S_ON_DEMAND, true);
 }
 
 static bool msm_trace_clicked(obs_properties_t *props, obs_property_t *property, void *data)
@@ -1846,6 +1986,8 @@ static obs_properties_t *msm_properties(void *data)
 	obs_property_list_add_int(p, obs_module_text("MotionSmoother.GpuAhead.1"), 1);
 	obs_property_list_add_int(p, obs_module_text("MotionSmoother.GpuAhead.2"), 2);
 	obs_property_set_long_description(p, obs_module_text("MotionSmoother.GpuAhead.Tooltip"));
+	p = obs_properties_add_bool(props, S_ON_DEMAND, obs_module_text("MotionSmoother.OnDemand"));
+	obs_property_set_long_description(p, obs_module_text("MotionSmoother.OnDemand.Tooltip"));
 
 	p = obs_properties_add_list(props, S_FLOW_W, obs_module_text("MotionSmoother.FlowWidth"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_INT);

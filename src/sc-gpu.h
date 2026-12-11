@@ -118,6 +118,33 @@ void sc_gpu_drop_reference(struct sc_gpu *g);
  * more for the GPU; every frame is then compared with the frame before it). Only while
  * nothing is in flight. Returns the depth in use: 1 if the driver lacks CUDA events. */
 int sc_gpu_set_depth(struct sc_gpu *g, int depth);
+
+/* On-demand motion ("Fill missing frames only"): every frame is only copied (cheap) on one
+ * stream; a frame later the caller decides, from the copy, whether it is new and needs
+ * motion (a new frame right after repeats), and only then is the optical flow queued, on a
+ * second stream. Flow jobs are collected with sc_gpu_collect, depth ticks later.
+ * Per tick: sc_gpu_od_copy_collect + sc_gpu_od_decide for last tick's copy, then
+ * sc_gpu_od_copy for this tick's frame. Switch only while nothing is queued. */
+struct sc_gpu_copy_result {
+	double wait_ms;
+	bool was_ready;
+	const uint8_t *thumb;    /* SC_THUMB_W x SC_THUMB_H */
+	const uint8_t *gray_cur; /* the frame's gray image (if copied to the CPU) */
+	bool has_changed;        /* the GPU counted the changed pixels */
+	uint32_t changed;
+	bool has_times;
+	double t_copy_ms;        /* GPU time of the copy step */
+};
+bool sc_gpu_od_enable(struct sc_gpu *g, bool on); /* returns whether it is on (needs CUDA events) */
+bool sc_gpu_od_active(const struct sc_gpu *g);
+int sc_gpu_od_copy(struct sc_gpu *g, bool want_gray); /* copy job id, -1 on error */
+bool sc_gpu_od_copy_collect(struct sc_gpu *g, int id, struct sc_gpu_copy_result *r);
+/* is_new: the copied frame becomes the reference for later motion. run_flow: queue the
+ * optical flow between the reference (before this frame) and this frame, into flow_target.
+ * Returns 1 if a flow job was queued, 0 if not (not asked, or no reference yet), -1 on a
+ * GPU error. */
+int sc_gpu_od_decide(struct sc_gpu *g, int id, bool is_new, bool run_flow, bool want_gray, int flow_target);
+void sc_gpu_od_reset(struct sc_gpu *g);
 int sc_gpu_depth(const struct sc_gpu *g);
 int sc_gpu_inflight(const struct sc_gpu *g);
 

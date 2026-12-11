@@ -117,6 +117,10 @@ typedef CUresult CUDAAPI tcuEventElapsedTime_t(float *ms, CUevent start, CUevent
 
 enum { T_START, T_PRE, T_ENGINE, T_END, T_EVENTS };
 
+#define SC_IN_SLOTS 4   /* optical flow input slots (2 used normally; on-demand rotates 4) */
+#define SC_PRE_JOBS 4   /* on-demand: ring of per-frame copy jobs */
+#define SC_ALL_JOBS (SC_GPU_MAX_DEPTH + SC_PRE_JOBS)
+
 struct sc_gpu_job {
 	/* pinned host memory for this job's results */
 	uint8_t *h_thumb, *h_fwd, *h_bwd, *h_gray[2], *h_cost;
@@ -125,6 +129,7 @@ struct sc_gpu_job {
 	CUevent ev; /* recorded after the job's work (NULL: wait for the whole stream) */
 	CUevent t_ev[T_EVENTS]; /* timing events (NULL if unavailable) */
 	bool timed;             /* all timing events were recorded for this job */
+	int od_pre;             /* on-demand flow job: the copy job holding its frame (-1: none) */
 
 	bool submitted, sub_flow, sub_gray;
 	int sub_cur, sub_ref;
@@ -141,13 +146,21 @@ struct sc_gpu {
 
 	CUcontext ctx;
 	CUstream stream;
+	/* On-demand motion: each frame's copy runs on 'stream'; the optical flow runs a frame
+	 * later, only for frames that need it, on 'fstream'. */
+	CUstream fstream;
+	bool od;
+	int od_ref_slot;             /* input slot of the last new frame (-1: none) */
+	int pre_w, pre_inflight;     /* copy-job ring: next to write, submitted not collected */
+	int pre_slot[SC_PRE_JOBS];   /* input slot each copy job wrote */
+	bool pre_undecided[SC_PRE_JOBS]; /* copied, not yet decided (its slot is still needed) */
 	NvOFHandle hof;
 
 	CUgraphicsResource res[2];            /* 0 = gray, 1 = thumb */
 	/* optional: the filter's raw flow textures, filled straight from the GPU (no CPU trip) */
 	CUgraphicsResource flow_res[SC_MAX_FLOW_TARGETS][2];
 	int n_flow_targets;
-	NvOFGPUBufferHandle in[2];            /* two input slots, CUarray */
+	NvOFGPUBufferHandle in[SC_IN_SLOTS];  /* input slots, CUarray */
 	NvOFGPUBufferHandle out_fwd, out_bwd; /* CUdeviceptr */
 	/* NVIDIA's own matching cost per vector (8-bit, lower = better match); optional */
 	/* API 5.0 (driver R525+): both directions from one call, which also lets the engine use
@@ -162,6 +175,7 @@ struct sc_gpu {
 	NV_OF_CUDA_BUFFER_STRIDE_INFO out_stride;
 
 	tcuStreamQuery *cuStreamQuery; /* optional */
+	tcuStreamWaitEvent *cuStreamWaitEvent; /* optional (needed for on-demand) */
 	/* optional: per-job events, so collect waits only for its own job (needed for depth 2) */
 	tcuEventCreate *cuEventCreate;
 	tcuEventDestroy_v2 *cuEventDestroy;
@@ -180,7 +194,7 @@ struct sc_gpu {
 	/* Jobs: what each submit queued and where its results land on the CPU. With depth 1
 	 * collect follows every submit (as before); with depth 2 a second job is queued
 	 * before the first is collected, so OBS rarely waits for the GPU. */
-	struct sc_gpu_job job[SC_GPU_MAX_DEPTH];
+	struct sc_gpu_job job[SC_ALL_JOBS]; /* 0..MAX_DEPTH-1: flow jobs, the rest: on-demand copy jobs */
 	int depth;      /* jobs that may be in flight: 1 or 2 */
 	int wj;         /* job written by the next submit */
 	int rj;         /* oldest job not collected yet */
@@ -280,6 +294,7 @@ static bool load_libs(struct sc_gpu *g)
 	}
 
 	g->cuStreamQuery = (tcuStreamQuery *)(void *)GetProcAddress(g->cuda_dll, "cuStreamQuery");
+	g->cuStreamWaitEvent = (tcuStreamWaitEvent *)(void *)GetProcAddress(g->cuda_dll, "cuStreamWaitEvent");
 	g->cuEventCreate = (tcuEventCreate *)(void *)GetProcAddress(g->cuda_dll, "cuEventCreate");
 	g->cuEventDestroy = (tcuEventDestroy_v2 *)(void *)GetProcAddress(g->cuda_dll, "cuEventDestroy_v2");
 	g->cuEventSynchronize = (tcuEventSynchronize *)(void *)GetProcAddress(g->cuda_dll, "cuEventSynchronize");
@@ -372,13 +387,14 @@ static void free_flow(struct sc_gpu *g)
 		g->of.nvOFDestroyGPUBufferCuda(g->cost_bwd);
 	g->cost_fwd = g->cost_bwd = NULL;
 	g->cost = false;
-	for (int i = 0; i < 2; i++)
+	for (int i = 0; i < SC_IN_SLOTS; i++) {
 		if (g->in[i])
 			g->of.nvOFDestroyGPUBufferCuda(g->in[i]);
+		g->in[i] = NULL;
+	}
 	g->of.nvOFDestroy(g->hof);
 	g->hof = NULL;
 	g->out_fwd = g->out_bwd = NULL;
-	g->in[0] = g->in[1] = NULL;
 }
 
 static bool init_flow(struct sc_gpu *g, enum sc_gpu_quality q)
@@ -445,7 +461,7 @@ static bool init_flow(struct sc_gpu *g, enum sc_gpu_quality q)
 	d.height = g->fh;
 	d.bufferUsage = NV_OF_BUFFER_USAGE_INPUT;
 	d.bufferFormat = NV_OF_BUFFER_FORMAT_GRAYSCALE8;
-	for (int i = 0; i < 2; i++)
+	for (int i = 0; i < SC_IN_SLOTS; i++)
 		if (!of_ok(g, g->of.nvOFCreateGPUBufferCuda(g->hof, &d, NV_OF_CUDA_BUFFER_TYPE_CUARRAY, &g->in[i]),
 			   "input buffer"))
 			return false;
@@ -491,7 +507,7 @@ static bool alloc_host(struct sc_gpu *g)
 {
 	size_t flow = (size_t)g->ow * 4 * g->oh, gray = (size_t)g->fw * g->fh;
 	void *p;
-	for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+	for (int j = 0; j < SC_ALL_JOBS; j++) {
 		struct sc_gpu_job *jb = &g->job[j];
 		if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, SC_THUMB_W * SC_THUMB_H, 0), "host alloc"))
 			return false;
@@ -554,6 +570,7 @@ struct sc_gpu *sc_gpu_create(void *d3d11_device, void *gray_tex, void *thumb_tex
 	g->ref = -1;
 	g->depth = 1;
 	g->last_cur = -1;
+	g->od_ref_slot = -1;
 
 	if (!load_libs(g)) {
 		/* nvcuda.dll / nvofapi64.dll missing or too old on an NVIDIA GPU: driver problem */
@@ -565,7 +582,8 @@ struct sc_gpu *sc_gpu_create(void *d3d11_device, void *gray_tex, void *thumb_tex
 	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
 		goto done;
 	pushed = true;
-	if (!cu_ok(g, g->cu.cuStreamCreate(&g->stream, CU_STREAM_NON_BLOCKING), "stream create"))
+	if (!cu_ok(g, g->cu.cuStreamCreate(&g->stream, CU_STREAM_NON_BLOCKING), "stream create") ||
+	    !cu_ok(g, g->cu.cuStreamCreate(&g->fstream, CU_STREAM_NON_BLOCKING), "stream create"))
 		goto done;
 	if (!cu_ok(g, g->cu.cuGraphicsD3D11RegisterResource(&g->res[0], gray_tex, CU_GRAPHICS_REGISTER_FLAGS_NONE),
 		   "register gray texture") ||
@@ -640,7 +658,7 @@ static void free_checks(struct sc_gpu *g)
 		if (g->d_ared[i])
 			g->ck.cuMemFree(g->d_ared[i]);
 		g->d_gray[i] = g->d_ared[i] = 0;
-		for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+		for (int j = 0; j < SC_ALL_JOBS; j++) {
 			if (g->job[j].h_ared[i])
 				g->cu.cuMemFreeHost(g->job[j].h_ared[i]);
 			g->job[j].h_ared[i] = NULL;
@@ -648,7 +666,7 @@ static void free_checks(struct sc_gpu *g)
 	}
 	if (g->d_count)
 		g->ck.cuMemFree(g->d_count);
-	for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+	for (int j = 0; j < SC_ALL_JOBS; j++) {
 		if (g->job[j].h_count)
 			g->cu.cuMemFreeHost(g->job[j].h_count);
 		g->job[j].h_count = NULL;
@@ -722,7 +740,7 @@ bool sc_gpu_enable_checks(struct sc_gpu *g, uint32_t k, uint32_t owa, uint32_t o
 	    !cu_ok(g, g->ck.cuMemAlloc(&g->d_gray[1], gray), "alloc") ||
 	    !cu_ok(g, g->ck.cuMemAlloc(&g->d_count, 4), "alloc"))
 		goto done;
-	for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+	for (int j = 0; j < SC_ALL_JOBS; j++) {
 		if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, 4, 0), "host alloc"))
 			goto done;
 		g->job[j].h_count = p;
@@ -731,7 +749,7 @@ bool sc_gpu_enable_checks(struct sc_gpu *g, uint32_t k, uint32_t owa, uint32_t o
 		for (int i = 0; i < 2; i++) {
 			if (!cu_ok(g, g->ck.cuMemAlloc(&g->d_ared[i], ared), "alloc"))
 				goto done;
-			for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+			for (int j = 0; j < SC_ALL_JOBS; j++) {
 				if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, ared, 0), "host alloc"))
 					goto done;
 				g->job[j].h_ared[i] = p;
@@ -795,6 +813,8 @@ void sc_gpu_destroy(struct sc_gpu *g)
 	if (g->ctx && g->cu.cuCtxPushCurrent && g->cu.cuCtxPushCurrent(g->ctx) == CUDA_SUCCESS) {
 		if (g->stream)
 			g->cu.cuStreamSynchronize(g->stream);
+		if (g->fstream)
+			g->cu.cuStreamSynchronize(g->fstream);
 		free_checks(g);
 		if (g->hof) {
 			if (g->out_fwd)
@@ -805,7 +825,7 @@ void sc_gpu_destroy(struct sc_gpu *g)
 				g->of.nvOFDestroyGPUBufferCuda(g->cost_fwd);
 			if (g->cost_bwd)
 				g->of.nvOFDestroyGPUBufferCuda(g->cost_bwd);
-			for (int i = 0; i < 2; i++)
+			for (int i = 0; i < SC_IN_SLOTS; i++)
 				if (g->in[i])
 					g->of.nvOFDestroyGPUBufferCuda(g->in[i]);
 			g->of.nvOFDestroy(g->hof);
@@ -814,7 +834,7 @@ void sc_gpu_destroy(struct sc_gpu *g)
 			if (g->res[i])
 				g->cu.cuGraphicsUnregisterResource(g->res[i]);
 		unregister_flow_targets(g);
-		for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+		for (int j = 0; j < SC_ALL_JOBS; j++) {
 			struct sc_gpu_job *jb = &g->job[j];
 			if (jb->h_thumb)
 				g->cu.cuMemFreeHost(jb->h_thumb);
@@ -835,6 +855,8 @@ void sc_gpu_destroy(struct sc_gpu *g)
 		}
 		if (g->stream)
 			g->cu.cuStreamDestroy(g->stream);
+		if (g->fstream)
+			g->cu.cuStreamDestroy(g->fstream);
 		CUcontext dummy;
 		g->cu.cuCtxPopCurrent(&dummy);
 		g->cu.cuCtxDestroy(g->ctx);
@@ -893,37 +915,20 @@ static void mark(struct sc_gpu *g, struct sc_gpu_job *jb, int e)
 		jb->timed = false;
 }
 
-bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
+/* First half of a frame's GPU work: copy OBS's gray frame into input slot g->cur, the
+ * thumbnail (and, if the CPU checks the frames, the gray image) to the CPU, and count the
+ * changed pixels on the GPU when the checks run there. Queued on g->stream. */
+static bool stage_copy(struct sc_gpu *g, struct sc_gpu_job *jb, bool want_gray, bool with_flow)
 {
-	CUcontext dummy;
 	CUarray gray_arr = NULL, thumb_arr = NULL;
-	bool ok = false, mapped = false;
-
-	if (g->inflight >= g->depth) {
-		set_err(g, "internal: %d jobs already queued", g->inflight);
-		return false;
-	}
-	struct sc_gpu_job *jb = &g->job[g->wj];
-	jb->submitted = false;
-	/* depth 2: the previous frame isn't collected yet, so whether it was new isn't known.
-	 * Compare with it anyway: a repeat differs from the last new frame in fewer than a
-	 * handful of pixels, so the flow comes out the same. Write the other input slot. */
-	if (g->depth > 1) {
-		g->ref = g->last_cur;
-		g->cur = g->last_cur >= 0 ? 1 - g->last_cur : 0;
-	}
-	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
-		return false;
-	jb->timed = g->cuEventElapsedTime != NULL;
-	mark(g, jb, T_START);
-
+	bool mapped = false;
 	/* waits on the GPU (not the CPU) for OBS's rendering into the two targets */
 	if (!cu_ok(g, g->cu.cuGraphicsMapResources(2, g->res, g->stream), "map"))
-		goto done;
+		goto fail;
 	mapped = true;
 	if (!cu_ok(g, g->cu.cuGraphicsSubResourceGetMappedArray(&gray_arr, g->res[0], 0, 0), "get gray array") ||
 	    !cu_ok(g, g->cu.cuGraphicsSubResourceGetMappedArray(&thumb_arr, g->res[1], 0, 0), "get thumb array"))
-		goto done;
+		goto fail;
 
 	CUDA_MEMCPY2D c;
 	memset(&c, 0, sizeof(c));
@@ -934,7 +939,7 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 	c.WidthInBytes = g->fw;
 	c.Height = g->fh;
 	if (!copy2d(g, &c, "copy gray"))
-		goto done;
+		goto fail;
 
 	memset(&c, 0, sizeof(c));
 	c.srcMemoryType = CU_MEMORYTYPE_ARRAY;
@@ -945,14 +950,14 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 	c.WidthInBytes = SC_THUMB_W;
 	c.Height = SC_THUMB_H;
 	if (!copy2d(g, &c, "copy thumbnail"))
-		goto done;
+		goto fail;
 
 	if (!cu_ok(g, g->cu.cuGraphicsUnmapResources(2, g->res, g->stream), "unmap"))
-		goto done;
+		goto fail;
 	mapped = false;
 
-	jb->sub_flow = g->ref >= 0;
-	jb->sub_gray = want_gray && jb->sub_flow;
+	jb->sub_flow = with_flow && g->ref >= 0;
+	jb->sub_gray = want_gray && g->ref >= 0;
 	jb->sub_counted = jb->sub_reduced = jb->sub_full_flow = false;
 
 	/* repeat detection: count the pixels that changed since the last frame. On the GPU
@@ -967,10 +972,10 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 		c.WidthInBytes = g->fw;
 		c.Height = g->fh;
 		if (!copy2d(g, &c, "copy gray on the GPU"))
-			goto done;
+			goto fail;
 		if (g->dg_prev) {
 			if (!launch_changed(g, jb, g->d_gray[g->dg], g->d_gray[1 - g->dg]))
-				goto done;
+				goto fail;
 			jb->sub_counted = true;
 		}
 		g->dg = 1 - g->dg;
@@ -988,8 +993,20 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 		c.WidthInBytes = g->fw;
 		c.Height = g->fh;
 		if (!copy2d(g, &c, "copy gray to host"))
-			goto done;
+			goto fail;
 	}
+	return true;
+fail:
+	if (mapped)
+		g->cu.cuGraphicsUnmapResources(2, g->res, g->stream);
+	return false;
+}
+
+/* Second half: the optical flow between input slots g->ref and g->cur, the flow into the
+ * filter's textures, and the results the CPU needs. Queued on g->stream. */
+static bool stage_flow(struct sc_gpu *g, struct sc_gpu_job *jb, int flow_target)
+{
+	CUDA_MEMCPY2D c;
 	jb->sub_cur = g->cur;
 	jb->sub_ref = g->ref;
 
@@ -1014,16 +1031,16 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 			out.bwdOutputBuffer = g->out_bwd;
 			out.bwdOutputCostBuffer = g->cost ? g->cost_bwd : NULL;
 			if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (both directions)"))
-				goto done;
+				return false;
 		} else {
 			if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (forward)"))
-				goto done;
+				return false;
 			in.inputFrame = g->in[g->cur];
 			in.referenceFrame = g->in[g->ref];
 			out.outputBuffer = g->out_bwd;
 			out.outputCostBuffer = g->cost ? g->cost_bwd : NULL;
 			if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (backward)"))
-				goto done;
+				return false;
 		}
 
 		mark(g, jb, T_ENGINE);
@@ -1032,7 +1049,7 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 		if (flow_target >= 0 && flow_target < g->n_flow_targets) {
 			CUgraphicsResource *fr = g->flow_res[flow_target];
 			if (!cu_ok(g, g->cu.cuGraphicsMapResources(2, fr, g->stream), "map flow textures"))
-				goto done;
+				return false;
 			CUarray arr[2] = {NULL, NULL};
 			bool fok = cu_ok(g, g->cu.cuGraphicsSubResourceGetMappedArray(&arr[0], fr[0], 0, 0),
 					 "get flow array") &&
@@ -1053,7 +1070,7 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 			/* unmap orders the copies before OBS's next use of the textures */
 			bool uok = cu_ok(g, g->cu.cuGraphicsUnmapResources(2, fr, g->stream), "unmap flow textures");
 			if (!fok || !uok)
-				goto done;
+				return false;
 		}
 
 		if (g->cost && jb->h_cost) {
@@ -1067,7 +1084,7 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 			c.WidthInBytes = g->ow;
 			c.Height = g->oh;
 			if (!copy2d(g, &c, "copy cost"))
-				goto done;
+				return false;
 		}
 		const size_t pitch = g->out_stride.strideInfo[0].strideXInBytes;
 		NvOFGPUBufferHandle outs[2] = {g->out_fwd, g->out_bwd};
@@ -1078,7 +1095,7 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 			for (int i = 0; i < 2; i++)
 				if (!launch_reduce(g, jb, g->of.nvOFGPUBufferGetCUdeviceptr(outs[i]), pitch, g->ow,
 						   g->oh, g->ak, i))
-					goto done;
+					return false;
 		/* the full flow comes to the CPU only if it is used there: the analysis needs it
 		 * as is (no averaging), or the filter uploads it (no GPU sharing) */
 		jb->sub_full_flow = !jb->sub_reduced || flow_target < 0;
@@ -1094,7 +1111,7 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 			c.WidthInBytes = (size_t)g->ow * 4;
 			c.Height = g->oh;
 			if (!copy2d(g, &c, "copy flow"))
-				goto done;
+				return false;
 		}
 		if (jb->sub_gray) { /* calibration also needs the reference frame's gray */
 			memset(&c, 0, sizeof(c));
@@ -1106,9 +1123,38 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 			c.WidthInBytes = g->fw;
 			c.Height = g->fh;
 			if (!copy2d(g, &c, "copy reference gray to host"))
-				goto done;
+				return false;
 		}
 	}
+	return true;
+}
+
+bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
+{
+	CUcontext dummy;
+	bool ok = false;
+
+	if (g->inflight >= g->depth) {
+		set_err(g, "internal: %d jobs already queued", g->inflight);
+		return false;
+	}
+	struct sc_gpu_job *jb = &g->job[g->wj];
+	jb->submitted = false;
+	jb->od_pre = -1;
+	/* depth 2: the previous frame isn't collected yet, so whether it was new isn't known.
+	 * Compare with it anyway: a repeat differs from the last new frame in fewer than a
+	 * handful of pixels, so the flow comes out the same. Write the other input slot. */
+	if (g->depth > 1) {
+		g->ref = g->last_cur;
+		g->cur = g->last_cur >= 0 ? 1 - g->last_cur : 0;
+	}
+	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
+		return false;
+	jb->timed = g->cuEventElapsedTime != NULL;
+	mark(g, jb, T_START);
+
+	if (!stage_copy(g, jb, want_gray, true) || !stage_flow(g, jb, flow_target))
+		goto done;
 	/* On Windows the CUDA driver collects queued work in a batch and may hold it back until
 	 * the next call that waits for it. A stream query hands the batch to the GPU now, so the
 	 * work runs while OBS finishes this frame instead of when the next frame asks for it. */
@@ -1126,8 +1172,6 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 	g->inflight++;
 	ok = true;
 done:
-	if (mapped)
-		g->cu.cuGraphicsUnmapResources(2, g->res, g->stream);
 	g->cu.cuCtxPopCurrent(&dummy);
 	return ok;
 }
@@ -1183,6 +1227,12 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 	r->has_gray = jb->sub_gray;
 	r->gray_prev = jb->h_gray[0];
 	r->gray_cur = jb->sub_gray_host ? jb->h_gray[1] : NULL;
+	if (jb->od_pre >= 0) { /* on-demand: this frame's copy was its own job */
+		const struct sc_gpu_job *pj = &g->job[SC_GPU_MAX_DEPTH + jb->od_pre];
+		r->thumb = pj->h_thumb;
+		r->gray_cur = pj->sub_gray_host ? pj->h_gray[1] : NULL;
+		r->has_gray = jb->sub_gray && r->gray_cur;
+	}
 	if (jb->timed) {
 		float a = 0, b = 0, c = 0;
 		CUcontext d2;
@@ -1215,6 +1265,216 @@ void sc_gpu_commit(struct sc_gpu *g, bool was_new)
 		/* repeated frame: keep the reference, overwrite the same slot next time */
 		g->cur = g->sub_cur;
 	}
+}
+
+
+/* ---------------- on-demand motion ---------------- */
+
+bool sc_gpu_od_enable(struct sc_gpu *g, bool on)
+{
+	CUcontext dummy;
+	if (!g || g->inflight || g->pre_inflight)
+		return g ? g->od : false;
+	bool can = g->cuStreamWaitEvent && g->fstream;
+	for (int p = 0; p < SC_PRE_JOBS && can; p++)
+		if (!g->job[SC_GPU_MAX_DEPTH + p].ev)
+			can = false;
+	for (int j = 0; j < SC_GPU_MAX_DEPTH && can; j++)
+		if (!g->job[j].ev)
+			can = false;
+	on = on && can;
+	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
+		return false;
+	/* the optical flow reads and writes its buffers on the stream its work is queued on */
+	CUstream st = on ? g->fstream : g->stream;
+	bool ok = of_ok(g, g->of.nvOFSetIOCudaStreams(g->hof, st, st), "set streams");
+	g->cu.cuCtxPopCurrent(&dummy);
+	g->od = on && ok;
+	g->od_ref_slot = -1;
+	g->pre_w = 0;
+	g->pre_inflight = 0;
+	for (int p = 0; p < SC_PRE_JOBS; p++) {
+		g->pre_undecided[p] = false;
+		g->job[SC_GPU_MAX_DEPTH + p].submitted = false;
+	}
+	return g->od;
+}
+
+bool sc_gpu_od_active(const struct sc_gpu *g)
+{
+	return g && g->od;
+}
+
+/* an input slot nobody needs: not the reference, not a frame waiting for its decision, not
+ * read or written by optical flow still queued */
+static int od_free_slot(const struct sc_gpu *g)
+{
+	bool busy[SC_IN_SLOTS] = {false};
+	if (g->od_ref_slot >= 0)
+		busy[g->od_ref_slot] = true;
+	for (int p = 0; p < SC_PRE_JOBS; p++)
+		if (g->pre_undecided[p])
+			busy[g->pre_slot[p]] = true;
+	for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+		const struct sc_gpu_job *jb = &g->job[j];
+		if (jb->submitted && jb->sub_flow) {
+			if (jb->sub_ref >= 0)
+				busy[jb->sub_ref] = true;
+			if (jb->sub_cur >= 0)
+				busy[jb->sub_cur] = true;
+		}
+	}
+	for (int i = 0; i < SC_IN_SLOTS; i++)
+		if (!busy[i])
+			return i;
+	return -1;
+}
+
+int sc_gpu_od_copy(struct sc_gpu *g, bool want_gray)
+{
+	CUcontext dummy;
+	if (!g->od)
+		return -1;
+	int p = g->pre_w;
+	struct sc_gpu_job *jb = &g->job[SC_GPU_MAX_DEPTH + p];
+	if (jb->submitted || g->pre_undecided[p]) {
+		set_err(g, "internal: copy job %d still in use", p);
+		return -1;
+	}
+	int slot = od_free_slot(g);
+	if (slot < 0) {
+		set_err(g, "internal: no free optical flow input slot");
+		return -1;
+	}
+	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
+		return -1;
+	jb->od_pre = -1;
+	jb->timed = g->cuEventElapsedTime != NULL;
+	mark(g, jb, T_START);
+	g->cur = slot;
+	g->ref = g->od_ref_slot;
+	bool ok = stage_copy(g, jb, want_gray, false);
+	if (ok) {
+		mark(g, jb, T_PRE);
+		ok = cu_ok(g, g->cuEventRecord(jb->ev, g->stream), "record event");
+	}
+	if (ok && g->flush && g->cuStreamQuery)
+		g->cuStreamQuery(g->stream);
+	g->cu.cuCtxPopCurrent(&dummy);
+	if (!ok)
+		return -1;
+	jb->submitted = true;
+	g->pre_slot[p] = slot;
+	g->pre_undecided[p] = true;
+	g->pre_w = (p + 1) % SC_PRE_JOBS;
+	g->pre_inflight++;
+	return p;
+}
+
+bool sc_gpu_od_copy_collect(struct sc_gpu *g, int p, struct sc_gpu_copy_result *r)
+{
+	CUcontext dummy;
+	LARGE_INTEGER f, t0, t1;
+	memset(r, 0, sizeof(*r));
+	if (p < 0 || p >= SC_PRE_JOBS)
+		return false;
+	struct sc_gpu_job *jb = &g->job[SC_GPU_MAX_DEPTH + p];
+	if (!jb->submitted)
+		return false;
+	jb->submitted = false;
+	g->pre_inflight--;
+	QueryPerformanceFrequency(&f);
+	QueryPerformanceCounter(&t0);
+	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
+		return false;
+	bool was_ready = g->cuEventQuery && g->cuEventQuery(jb->ev) == CUDA_SUCCESS;
+	bool ok = cu_ok(g, g->cuEventSynchronize(jb->ev), "synchronize");
+	float ms = 0;
+	if (ok && jb->timed && g->cuEventElapsedTime(&ms, jb->t_ev[T_START], jb->t_ev[T_PRE]) == CUDA_SUCCESS) {
+		r->has_times = true;
+		r->t_copy_ms = ms;
+	}
+	g->cu.cuCtxPopCurrent(&dummy);
+	QueryPerformanceCounter(&t1);
+	if (!ok)
+		return false;
+	r->wait_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+	r->was_ready = was_ready;
+	r->thumb = jb->h_thumb;
+	r->gray_cur = jb->sub_gray_host ? jb->h_gray[1] : NULL;
+	r->has_changed = jb->sub_counted;
+	r->changed = jb->sub_counted ? *jb->h_count : 0;
+	return true;
+}
+
+int sc_gpu_od_decide(struct sc_gpu *g, int p, bool is_new, bool run_flow, bool want_gray, int flow_target)
+{
+	CUcontext dummy;
+	bool ok = true, queued = false;
+	if (p < 0 || p >= SC_PRE_JOBS || !g->pre_undecided[p])
+		return -1;
+	if (run_flow && g->od_ref_slot >= 0) {
+		if (g->inflight >= g->depth) {
+			set_err(g, "internal: %d jobs already queued", g->inflight);
+			ok = false;
+		} else if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context")) {
+			ok = false;
+		} else {
+			struct sc_gpu_job *jb = &g->job[g->wj];
+			struct sc_gpu_job *pj = &g->job[SC_GPU_MAX_DEPTH + p];
+			jb->submitted = false;
+			jb->od_pre = p;
+			/* everything in this job goes on the optical flow stream, after the frame's copy */
+			CUstream copy_stream = g->stream;
+			g->stream = g->fstream;
+			ok = cu_ok(g, g->cuStreamWaitEvent(g->stream, pj->ev, 0), "wait for copy");
+			jb->timed = g->cuEventElapsedTime != NULL;
+			mark(g, jb, T_START);
+			g->ref = g->od_ref_slot;
+			g->cur = g->pre_slot[p];
+			jb->sub_flow = true;
+			jb->sub_gray = want_gray && pj->sub_gray_host;
+			jb->sub_gray_host = false;
+			jb->sub_counted = jb->sub_reduced = jb->sub_full_flow = false;
+			ok = ok && stage_flow(g, jb, flow_target);
+			if (ok) {
+				mark(g, jb, T_END);
+				ok = cu_ok(g, g->cuEventRecord(jb->ev, g->stream), "record event");
+			}
+			if (ok && g->flush && g->cuStreamQuery)
+				g->cuStreamQuery(g->stream);
+			g->stream = copy_stream;
+			g->cu.cuCtxPopCurrent(&dummy);
+			if (ok) {
+				jb->submitted = true;
+				g->wj = (g->wj + 1) % SC_GPU_MAX_DEPTH;
+				g->inflight++;
+				queued = true;
+			}
+		}
+	}
+	if (is_new)
+		g->od_ref_slot = g->pre_slot[p];
+	g->pre_undecided[p] = false;
+	return ok ? (queued ? 1 : 0) : -1;
+}
+
+void sc_gpu_od_reset(struct sc_gpu *g)
+{
+	/* the caller has collected its flow jobs; drop copies nobody will decide */
+	CUcontext dummy;
+	if (!g)
+		return;
+	if (g->pre_inflight && cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context")) {
+		g->cu.cuStreamSynchronize(g->stream);
+		g->cu.cuCtxPopCurrent(&dummy);
+	}
+	for (int p = 0; p < SC_PRE_JOBS; p++) {
+		g->pre_undecided[p] = false;
+		g->job[SC_GPU_MAX_DEPTH + p].submitted = false;
+	}
+	g->pre_inflight = 0;
+	g->od_ref_slot = -1;
 }
 
 void sc_gpu_drop_reference(struct sc_gpu *g)

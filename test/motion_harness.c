@@ -294,13 +294,16 @@ static long long g_set_grid = 4;
 /* MH_GPU_AHEAD=2 runs every scenario with the GPU working 2 frames ahead; the delay is
  * raised by one so the engine sees exactly as far ahead as in the normal run */
 static long long g_set_ahead = 1;
+/* MH_OD=1: motion only when needed (Fill missing frames only); one more tick of delay keeps
+ * the engine's view the same */
+static bool g_set_od = false;
 long long obs_data_get_int(obs_data_t *d, const char *n)
 {
 	(void)d;
 	if (!strcmp(n, "ghost_vs_smooth"))
 		return g_set_ghost;
 	if (!strcmp(n, "delay_frames"))
-		return g_set_delay + g_set_ahead - 1;
+		return g_set_delay + g_set_ahead - 1 + (g_set_od && g_set_ghost == 3 ? 1 : 0);
 	if (!strcmp(n, "gpu_frames_ahead"))
 		return g_set_ahead;
 	if (!strcmp(n, "fill_max_repeats"))
@@ -336,6 +339,8 @@ bool obs_data_get_bool(obs_data_t *d, const char *n)
 		return g_set_occl;
 	if (!strcmp(n, "motion_fallback"))
 		return g_set_fallback;
+	if (!strcmp(n, "motion_on_demand"))
+		return g_set_od;
 	return false;
 }
 void obs_data_set_default_bool(obs_data_t *d, const char *n, bool v) { (void)d; (void)n; (void)v; }
@@ -463,6 +468,7 @@ void gs_stagesurface_unmap(gs_stagesurf_t *st) { (void)st; }
 #define OW ((FW + 3) / 4)
 #define OH ((FH + 3) / 4)
 struct mjob {
+	int od_pre; /* on demand: the copy job holding this frame (-1: none) */
 	bool sub_flow, sub_gray, sub_counted, sub_reduced, sub_full, sub_gray_host;
 	int sub_cur;
 	uint32_t count;
@@ -472,8 +478,8 @@ struct mjob {
 };
 struct sc_gpu {
 	int cur, ref;
-	double pos[2]; /* position of the gray frame in each input slot */
-	int content[2];
+	double pos[4]; /* position of the gray frame in each input slot (4 used on demand) */
+	int content[4];
 	bool sub_flow, sub_gray, submitted;
 	int sub_cur, sub_ref;
 	uint8_t thumb[SC_THUMB_W * SC_THUMB_H];
@@ -495,6 +501,18 @@ struct sc_gpu {
 	/* queued jobs: each submit's results are copied here, collect reads the oldest */
 	int depth, wj, rj, inflight, last_cur;
 	struct mjob *job[SC_GPU_MAX_DEPTH];
+	/* on demand: copy jobs (each frame), decided a tick later */
+	bool od;
+	int od_ref, pre_w;
+	bool job_inflight[SC_GPU_MAX_DEPTH];
+	int job_slots[SC_GPU_MAX_DEPTH][2];
+	struct mpre {
+		bool submitted, undecided, gray_host, counted;
+		int slot;
+		uint32_t count;
+		uint8_t thumb[SC_THUMB_W * SC_THUMB_H];
+		uint8_t gray[FW * FH];
+	} pre[4];
 };
 static uint8_t g_tex_row[8192 * 2];
 static double g_fw_scale = 1.0; /* flow width in use / FW: the engine reports motion in its own pixels */
@@ -563,6 +581,7 @@ struct sc_gpu *sc_gpu_create(void *d, void *gt, void *tt, uint32_t fw, uint32_t 
 	g->ref = -1;
 	g->depth = 1;
 	g->last_cur = -1;
+	g->od_ref = -1;
 	for (int j = 0; j < SC_GPU_MAX_DEPTH; j++)
 		g->job[j] = calloc(1, sizeof(struct mjob));
 	g->grid = grid;
@@ -629,45 +648,8 @@ bool sc_gpu_enable_checks(struct sc_gpu *g, uint32_t k, uint32_t owa, uint32_t o
 	return true;
 }
 bool sc_gpu_checks_on(const struct sc_gpu *g) { return g->checks; }
-bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
+static void mock_flow(struct sc_gpu *g, int flow_target)
 {
-	g_submits++;
-	if (g->inflight >= g->depth) {
-		g_overqueued++;
-		return false;
-	}
-	if (g->depth > 1) {
-		g->ref = g->last_cur;
-		g->cur = g->last_cur >= 0 ? 1 - g->last_cur : 0;
-	}
-	g->pos[g->cur] = g_world_pos;
-	g->content[g->cur] = g_world_content;
-	memset(g->thumb, (uint8_t)(g_world_content * 37 + 11), sizeof(g->thumb));
-	g->sub_flow = g->ref >= 0;
-	g->sub_gray = want_gray && g->sub_flow;
-	g->sub_cur = g->cur;
-	g->sub_ref = g->ref;
-	g->sub_counted = g->sub_reduced = false;
-	g->sub_full = true;
-	if (g->checks) {
-		fill_gray(g->dgray[g->dg], g_world_pos, g_world_content);
-		if (g->dg_prev) {
-			unsigned long long n = 0;
-			for (uint32_t y = 0; y < FH; y++)
-				for (unsigned sg = 0; sg < (FW + SCK_SEG - 1) / SCK_SEG; sg++)
-					n += sck_count_segment(g->dgray[g->dg], g->dgray[1 - g->dg], FW, FW, y, sg, g->md);
-			g->count = (uint32_t)n;
-			g->sub_counted = true;
-			g_gpu_counts++;
-		}
-		g->dg = 1 - g->dg;
-		g->dg_prev = true;
-	}
-	g->sub_gray_host = !g->checks || g->sub_gray;
-	if (g->sub_gray_host)
-		fill_gray(g->gray[1], g_world_pos, g_world_content);
-	else
-		memset(g->gray[1], 0xEE, sizeof(g->gray[1])); /* must not be read */
 	if (g->sub_flow) {
 		double pc = g->pos[g->cur], pr = g->pos[g->ref];
 		/* convention H+: in(p) = ref(p + E). fwd: in=prev ref=cur -> E = prev - cur */
@@ -721,8 +703,13 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 			memset(g->bwd, 0xEE, sizeof(g->bwd));
 		}
 	}
+}
+
+static void mock_store_job(struct sc_gpu *g, int od_pre)
+{
 	/* the job's results, as they would land in its own host buffers */
 	struct mjob *jb = g->job[g->wj];
+	jb->od_pre = od_pre;
 	jb->sub_flow = g->sub_flow;
 	jb->sub_gray = g->sub_gray;
 	jb->sub_counted = g->sub_counted;
@@ -743,6 +730,178 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 	if (g->inflight > g_max_inflight)
 		g_max_inflight = g->inflight;
 	g->submitted = true;
+}
+
+
+static int g_od_copies, g_od_flows, g_od_slot_clash;
+bool sc_gpu_od_enable(struct sc_gpu *g, bool on)
+{
+	if (g->inflight)
+		return g->od;
+	g->od = on;
+	g->od_ref = -1;
+	g->pre_w = 0;
+	memset(g->pre, 0, sizeof(g->pre));
+	return on;
+}
+bool sc_gpu_od_active(const struct sc_gpu *g) { return g->od; }
+static int mock_free_slot(const struct sc_gpu *g)
+{
+	bool busy[4] = {false};
+	if (g->od_ref >= 0)
+		busy[g->od_ref] = true;
+	for (int p = 0; p < 4; p++)
+		if (g->pre[p].undecided)
+			busy[g->pre[p].slot] = true;
+	for (int j = 0; j < SC_GPU_MAX_DEPTH; j++)
+		if (g->job_inflight[j]) {
+			busy[g->job_slots[j][0]] = true;
+			busy[g->job_slots[j][1]] = true;
+		}
+	for (int i = 0; i < 4; i++)
+		if (!busy[i])
+			return i;
+	return -1;
+}
+int sc_gpu_od_copy(struct sc_gpu *g, bool want_gray)
+{
+	g_submits++;
+	int p = g->pre_w;
+	struct mpre *pj = &g->pre[p];
+	if (!g->od || pj->submitted || pj->undecided) {
+		g_overqueued++;
+		return -1;
+	}
+	int slot = mock_free_slot(g);
+	if (slot < 0) {
+		g_od_slot_clash++;
+		return -1;
+	}
+	g->pos[slot] = g_world_pos;
+	g->content[slot] = g_world_content;
+	memset(pj->thumb, (uint8_t)(g_world_content * 37 + 11), sizeof(pj->thumb));
+	pj->counted = false;
+	if (g->checks) {
+		fill_gray(g->dgray[g->dg], g_world_pos, g_world_content);
+		if (g->dg_prev) {
+			unsigned long long n = 0;
+			for (uint32_t y = 0; y < FH; y++)
+				for (unsigned sg = 0; sg < (FW + SCK_SEG - 1) / SCK_SEG; sg++)
+					n += sck_count_segment(g->dgray[g->dg], g->dgray[1 - g->dg], FW, FW, y, sg, g->md);
+			pj->count = (uint32_t)n;
+			pj->counted = true;
+			g_gpu_counts++;
+		}
+		g->dg = 1 - g->dg;
+		g->dg_prev = true;
+	}
+	pj->gray_host = !g->checks || want_gray;
+	if (pj->gray_host)
+		fill_gray(pj->gray, g_world_pos, g_world_content);
+	else
+		memset(pj->gray, 0xEE, sizeof(pj->gray));
+	pj->slot = slot;
+	pj->submitted = true;
+	pj->undecided = true;
+	g->pre_w = (p + 1) % 4;
+	g_od_copies++;
+	return p;
+}
+bool sc_gpu_od_copy_collect(struct sc_gpu *g, int p, struct sc_gpu_copy_result *r)
+{
+	memset(r, 0, sizeof(*r));
+	if (p < 0 || p >= 4 || !g->pre[p].submitted)
+		return false;
+	struct mpre *pj = &g->pre[p];
+	pj->submitted = false;
+	r->thumb = pj->thumb;
+	r->gray_cur = pj->gray_host ? pj->gray : NULL;
+	r->has_changed = pj->counted;
+	r->changed = pj->count;
+	r->was_ready = true;
+	r->has_times = true;
+	r->t_copy_ms = 1.0;
+	return true;
+}
+int sc_gpu_od_decide(struct sc_gpu *g, int p, bool is_new, bool run_flow, bool want_gray, int flow_target)
+{
+	if (p < 0 || p >= 4 || !g->pre[p].undecided)
+		return -1;
+	int queued = 0;
+	if (run_flow && g->od_ref >= 0) {
+		if (g->inflight >= g->depth) {
+			g_overqueued++;
+			return -1;
+		}
+		g->ref = g->od_ref;
+		g->cur = g->pre[p].slot;
+		g->sub_flow = true;
+		g->sub_gray = want_gray && g->pre[p].gray_host;
+		g->sub_cur = g->cur;
+		g->sub_ref = g->ref;
+		g->sub_counted = g->sub_reduced = false;
+		g->sub_full = true;
+		g->sub_gray_host = false;
+		g->job_inflight[g->wj] = true;
+		g->job_slots[g->wj][0] = g->ref;
+		g->job_slots[g->wj][1] = g->cur;
+		mock_flow(g, flow_target);
+		mock_store_job(g, p);
+		g_od_flows++;
+		queued = 1;
+	}
+	if (is_new)
+		g->od_ref = g->pre[p].slot;
+	g->pre[p].undecided = false;
+	return queued;
+}
+void sc_gpu_od_reset(struct sc_gpu *g)
+{
+	for (int p = 0; p < 4; p++)
+		g->pre[p].submitted = g->pre[p].undecided = false;
+	g->od_ref = -1;
+}
+bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
+{
+	g_submits++;
+	if (g->inflight >= g->depth) {
+		g_overqueued++;
+		return false;
+	}
+	if (g->depth > 1) {
+		g->ref = g->last_cur;
+		g->cur = g->last_cur >= 0 ? 1 - g->last_cur : 0;
+	}
+	g->pos[g->cur] = g_world_pos;
+	g->content[g->cur] = g_world_content;
+	memset(g->thumb, (uint8_t)(g_world_content * 37 + 11), sizeof(g->thumb));
+	g->sub_flow = g->ref >= 0;
+	g->sub_gray = want_gray && g->sub_flow;
+	g->sub_cur = g->cur;
+	g->sub_ref = g->ref;
+	g->sub_counted = g->sub_reduced = false;
+	g->sub_full = true;
+	if (g->checks) {
+		fill_gray(g->dgray[g->dg], g_world_pos, g_world_content);
+		if (g->dg_prev) {
+			unsigned long long n = 0;
+			for (uint32_t y = 0; y < FH; y++)
+				for (unsigned sg = 0; sg < (FW + SCK_SEG - 1) / SCK_SEG; sg++)
+					n += sck_count_segment(g->dgray[g->dg], g->dgray[1 - g->dg], FW, FW, y, sg, g->md);
+			g->count = (uint32_t)n;
+			g->sub_counted = true;
+			g_gpu_counts++;
+		}
+		g->dg = 1 - g->dg;
+		g->dg_prev = true;
+	}
+	g->sub_gray_host = !g->checks || g->sub_gray;
+	if (g->sub_gray_host)
+		fill_gray(g->gray[1], g_world_pos, g_world_content);
+	else
+		memset(g->gray[1], 0xEE, sizeof(g->gray[1])); /* must not be read */
+	mock_flow(g, flow_target);
+	mock_store_job(g, -1);
 	return true;
 }
 bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
@@ -751,6 +910,7 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 	if (g->inflight <= 0)
 		return false;
 	struct mjob *jb = g->job[g->rj];
+	g->job_inflight[g->rj] = false;
 	g->rj = (g->rj + 1) % SC_GPU_MAX_DEPTH;
 	g->inflight--;
 	g->sub_cur = jb->sub_cur;
@@ -772,6 +932,12 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 	r->has_gray = jb->sub_gray;
 	r->gray_prev = jb->gray[0];
 	r->gray_cur = jb->sub_gray_host ? jb->gray[1] : NULL;
+	if (jb->od_pre >= 0) {
+		const struct mpre *pj = &g->pre[jb->od_pre];
+		r->thumb = pj->thumb;
+		r->gray_cur = pj->gray_host ? pj->gray : NULL;
+		r->has_gray = jb->sub_gray && r->gray_cur;
+	}
 	r->has_times = jb->sub_flow;
 	r->t_pre_ms = 1.0;
 	r->t_engine_ms = 2.0;
@@ -916,7 +1082,8 @@ int main(void)
 {
 	if (getenv("MH_GPU_AHEAD"))
 		g_set_ahead = atoi(getenv("MH_GPU_AHEAD")) >= 2 ? 2 : 1;
-	printf("GPU works %lld frame(s) ahead\n", g_set_ahead);
+	g_set_od = getenv("MH_OD") && atoi(getenv("MH_OD")) == 1;
+	printf("GPU works %lld frame(s) ahead, motion on demand %s\n", g_set_ahead, g_set_od ? "on" : "off");
 	uint32_t r = 99;
 	for (int i = 0; i < 8192 * 2; i++) {
 		r = r * 1103515245u + 12345u;
@@ -1000,7 +1167,14 @@ int main(void)
 		g_set_delay = 3;
 		struct scenario sf = {"game 50 fps -> 60, fill missing frames only, delay 3", 50, 60, 30, 1, -1, -1, 600};
 		g_prep_draws = 0;
+		g_od_copies = g_od_flows = g_od_slot_clash = 0;
 		run(&sf, &iw, &ow);
+		if (g_set_od) {
+			/* 50 fps on 60: 10 repeats a second, so motion is needed ~10 times a second */
+			CHECK(g_od_slot_clash == 0 && g_od_flows > 0 && g_od_flows * 4 < g_od_copies,
+			      "on demand: optical flow ran for %d of %d frames (no slot clash: %d)", g_od_flows,
+			      g_od_copies, g_od_slot_clash);
+		}
 		/* flow is only prepared for frames that get built from it: 2 passes per filled repeat
 		 * at most, not 2 per new frame (~1500 new frames in 30 s) */
 		CHECK(g_prep_draws <= 2 * g_interp_draws + 4,
