@@ -14,6 +14,8 @@
 #include <obs-module.h>
 #include <util/platform.h>
 #include <util/dstr.h>
+#include <util/threading.h>
+#include <string.h>
 #include <plugin-support.h>
 
 #include "sc-live.h"
@@ -27,11 +29,24 @@
 
 #define REFRESH_NS 250000000ULL /* re-check the numbers 4 times a second */
 
+struct look {
+	char *label;
+	bool show_gen;
+	char *face;     /* never empty: falls back to Arial */
+	int size;       /* never 0: falls back to 96 */
+	int64_t flags;  /* OBS_FONT_BOLD etc. */
+	uint32_t color; /* 0xBBGGRR, as OBS color properties store it */
+	bool outline;
+	int bk_opacity;
+};
+
 struct gfps {
 	obs_source_t *self;
-	obs_source_t *text; /* private Text (GDI+) child */
-	obs_data_t *cfg;    /* our settings, kept for rebuilding the child's */
-	char *shown;        /* text currently on screen */
+	obs_source_t *text; /* private Text (GDI+) child; only touched on the graphics thread after create */
+	pthread_mutex_t lock;
+	struct look look;  /* latest settings (written by update on any thread, under lock) */
+	bool look_changed; /* under lock */
+	char *shown;       /* text currently on screen (graphics thread) */
 	uint64_t next_ns;
 };
 
@@ -41,83 +56,113 @@ static const char *gfps_name(void *unused)
 	return obs_module_text("GameFps.Name");
 }
 
-/* the child's settings: our look plus the current text */
-static obs_data_t *child_settings(struct gfps *s, const char *text)
+static void look_free(struct look *l)
 {
-	obs_data_t *c = obs_data_create();
-	obs_data_t *font = obs_data_get_obj(s->cfg, S_FONT);
+	bfree(l->label);
+	bfree(l->face);
+	memset(l, 0, sizeof(*l));
+}
+
+static void look_copy(struct look *dst, const struct look *src)
+{
+	*dst = *src;
+	dst->label = bstrdup(src->label ? src->label : "");
+	dst->face = bstrdup(src->face ? src->face : "Arial");
+}
+
+/* read our settings into plain values, with safe fallbacks for the font (the GDI+ text
+ * source never builds a font when the face is empty and the size is 0, and then crashes
+ * measuring text, so we always hand it a real face and size) */
+static void look_read(struct look *l, obs_data_t *settings)
+{
+	l->label = bstrdup(obs_data_get_string(settings, S_LABEL));
+	l->show_gen = obs_data_get_bool(settings, S_SHOW_GEN);
+	l->face = NULL;
+	l->size = 0;
+	l->flags = 0;
+	obs_data_t *font = obs_data_get_obj(settings, S_FONT);
 	if (font) {
-		obs_data_set_obj(c, "font", font);
+		const char *face = obs_data_get_string(font, "face");
+		if (face && *face)
+			l->face = bstrdup(face);
+		l->size = (int)obs_data_get_int(font, "size");
+		l->flags = obs_data_get_int(font, "flags");
 		obs_data_release(font);
 	}
-	obs_data_set_int(c, "color", obs_data_get_int(s->cfg, S_COLOR) & 0xFFFFFF);
+	if (!l->face)
+		l->face = bstrdup("Arial");
+	if (l->size < 8 || l->size > 1000)
+		l->size = 96;
+	l->color = (uint32_t)obs_data_get_int(settings, S_COLOR) & 0xFFFFFF;
+	l->outline = obs_data_get_bool(settings, S_OUTLINE);
+	l->bk_opacity = (int)obs_data_get_int(settings, S_BKOPACITY);
+	if (l->bk_opacity < 0 || l->bk_opacity > 100)
+		l->bk_opacity = 60;
+}
+
+/* the child's settings: every value set explicitly (no shared or default-only objects) */
+static obs_data_t *child_settings(const struct look *l, const char *text)
+{
+	obs_data_t *c = obs_data_create();
+	obs_data_t *font = obs_data_create();
+	obs_data_set_string(font, "face", l->face);
+	obs_data_set_int(font, "size", l->size);
+	obs_data_set_int(font, "flags", l->flags);
+	obs_data_set_obj(c, "font", font);
+	obs_data_release(font);
+	obs_data_set_int(c, "color", l->color);
 	obs_data_set_int(c, "opacity", 100);
-	bool outline = obs_data_get_bool(s->cfg, S_OUTLINE);
-	obs_data_set_bool(c, "outline", outline);
+	obs_data_set_bool(c, "outline", l->outline);
 	obs_data_set_int(c, "outline_size", 4);
 	obs_data_set_int(c, "outline_color", 0x000000);
 	obs_data_set_int(c, "outline_opacity", 100);
 	obs_data_set_int(c, "bk_color", 0x000000);
-	obs_data_set_int(c, "bk_opacity", obs_data_get_int(s->cfg, S_BKOPACITY));
+	obs_data_set_int(c, "bk_opacity", l->bk_opacity);
 	obs_data_set_bool(c, "antialiasing", true);
-	obs_data_set_string(c, "text", text);
+	obs_data_set_string(c, "text", text && *text ? text : "--");
 	return c;
 }
 
-static void build_text(struct gfps *s, struct dstr *out, uint64_t now)
+static void build_text(const struct look *l, struct dstr *out, uint64_t now)
 {
 	struct sc_live_rates r;
-	const char *label = obs_data_get_string(s->cfg, S_LABEL);
 	if (!sc_live_get(&r, now)) {
-		dstr_printf(out, "%s--", label);
+		dstr_printf(out, "%s--", l->label);
 		return;
 	}
-	dstr_printf(out, "%s%.0f", label, r.real_fps);
-	if (obs_data_get_bool(s->cfg, S_SHOW_GEN))
+	dstr_printf(out, "%s%.0f", l->label, r.real_fps);
+	if (l->show_gen)
 		dstr_catf(out, "\n%s%.0f", obs_module_text("GameFps.GeneratedLine"), r.gen_fps);
-}
-
-static void push_text(struct gfps *s, const char *text, bool force)
-{
-	if (!s->text)
-		return;
-	if (!force && s->shown && strcmp(s->shown, text) == 0)
-		return; /* unchanged: don't make the text source redraw */
-	obs_data_t *c = child_settings(s, text);
-	obs_source_update(s->text, c);
-	obs_data_release(c);
-	bfree(s->shown);
-	s->shown = bstrdup(text);
 }
 
 static void gfps_update(void *data, obs_data_t *settings)
 {
 	struct gfps *s = data;
-	obs_data_release(s->cfg);
-	s->cfg = settings;
-	obs_data_addref(settings);
-	struct dstr t = {0};
-	build_text(s, &t, os_gettime_ns());
-	push_text(s, t.array ? t.array : "", true);
-	dstr_free(&t);
+	struct look l;
+	look_read(&l, settings);
+	pthread_mutex_lock(&s->lock);
+	look_free(&s->look);
+	s->look = l;
+	s->look_changed = true; /* the graphics thread applies it on its next tick */
+	pthread_mutex_unlock(&s->lock);
 }
 
 static void *gfps_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct gfps *s = bzalloc(sizeof(*s));
 	s->self = source;
-	s->cfg = settings;
-	obs_data_addref(settings);
+	pthread_mutex_init(&s->lock, NULL);
+	look_read(&s->look, settings);
 
 	const char *id = obs_get_latest_input_type_id("text_gdiplus");
 	if (id) {
-		obs_data_t *c = child_settings(s, "--");
+		obs_data_t *c = child_settings(&s->look, "--");
 		s->text = obs_source_create_private(id, "Game PC FPS text", c);
 		obs_data_release(c);
 	}
 	if (!s->text)
 		obs_log(LOG_WARNING, "[Game PC FPS] OBS's Text (GDI+) source isn't available, so nothing can be shown");
-	gfps_update(s, settings);
+	s->shown = bstrdup("--");
 	return s;
 }
 
@@ -125,7 +170,8 @@ static void gfps_destroy(void *data)
 {
 	struct gfps *s = data;
 	obs_source_release(s->text);
-	obs_data_release(s->cfg);
+	look_free(&s->look);
+	pthread_mutex_destroy(&s->lock);
 	bfree(s->shown);
 	bfree(s);
 }
@@ -135,13 +181,30 @@ static void gfps_tick(void *data, float seconds)
 	UNUSED_PARAMETER(seconds);
 	struct gfps *s = data;
 	uint64_t now = os_gettime_ns();
-	if (now < s->next_ns)
-		return;
-	s->next_ns = now + REFRESH_NS;
-	struct dstr t = {0};
-	build_text(s, &t, now);
-	push_text(s, t.array ? t.array : "", false);
-	dstr_free(&t);
+
+	struct look l;
+	bool changed;
+	pthread_mutex_lock(&s->lock);
+	changed = s->look_changed;
+	s->look_changed = false;
+	look_copy(&l, &s->look);
+	pthread_mutex_unlock(&s->lock);
+
+	if (changed || now >= s->next_ns) {
+		s->next_ns = now + REFRESH_NS;
+		struct dstr t = {0};
+		build_text(&l, &t, now);
+		const char *txt = t.array ? t.array : "--";
+		if (s->text && (changed || !s->shown || strcmp(s->shown, txt) != 0)) {
+			obs_data_t *c = child_settings(&l, txt);
+			obs_source_update(s->text, c);
+			obs_data_release(c);
+			bfree(s->shown);
+			s->shown = bstrdup(txt);
+		}
+		dstr_free(&t);
+	}
+	look_free(&l);
 }
 
 static void gfps_render(void *data, gs_effect_t *effect)

@@ -1,5 +1,5 @@
-Grouwdi-OBS-OptiFlowFG 1.2a - manual install
-(Or run Grouwdi-OBS-OptiFlowFG-1.2a-Setup.exe, which does all of this for you.)
+Grouwdi-OBS-OptiFlowFG 1.2b - manual install
+(Or run Grouwdi-OBS-OptiFlowFG-1.2b-Setup.exe, which does all of this for you.)
 
 1. Close OBS.
 2. If you used an earlier version, delete its folder first. Any of:
@@ -16,7 +16,7 @@ Grouwdi-OBS-OptiFlowFG 1.2a - manual install
    You should end up with:
       C:\ProgramData\obs-studio\plugins\Grouwdi-OBS-OptiFlowFG\bin\64bit\Grouwdi-OBS-OptiFlowFG.dll
 4. Start OBS. Help > Log Files > View Current Log should show
-      [Grouwdi-OBS-OptiFlowFG] loaded (version 1.2a)
+      [Grouwdi-OBS-OptiFlowFG] loaded (version 1.2b)
 5. New install only: pan the camera for a few seconds once, so the flow direction is
    calibrated and saved.
 
