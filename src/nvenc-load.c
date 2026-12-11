@@ -25,7 +25,7 @@ typedef nvmlReturn_t (*nvml_shutdown_fn)(void);
 typedef nvmlReturn_t (*nvml_count_fn)(unsigned int *);
 typedef nvmlReturn_t (*nvml_handle_fn)(unsigned int, nvmlDevice_t *);
 typedef nvmlReturn_t (*nvml_name_fn)(nvmlDevice_t, char *, unsigned int);
-typedef nvmlReturn_t (*nvml_enc_fn)(nvmlDevice_t, unsigned int *, unsigned int *);
+typedef nvmlReturn_t (*nvml_util_fn)(nvmlDevice_t, unsigned int *, unsigned int *);
 
 #define POLL_MS 250
 #define RETRY_NS 5000000000ULL /* NVML not available: try again after this long */
@@ -41,8 +41,8 @@ static struct {
 	/* written by the thread, under lock */
 	int count;
 	char names[NVENC_LOAD_MAX_GPUS][96];
-	unsigned pct[NVENC_LOAD_MAX_GPUS];
-	bool ok[NVENC_LOAD_MAX_GPUS];
+	unsigned pct[NVENC_LOAD_KINDS][NVENC_LOAD_MAX_GPUS];
+	bool ok[NVENC_LOAD_KINDS][NVENC_LOAD_MAX_GPUS];
 } g;
 
 /* thread-only state */
@@ -52,7 +52,7 @@ static nvml_shutdown_fn p_shutdown;
 static nvml_count_fn p_count;
 static nvml_handle_fn p_handle;
 static nvml_name_fn p_name;
-static nvml_enc_fn p_enc;
+static nvml_util_fn p_util[NVENC_LOAD_KINDS]; /* encoder; optical flow (newer drivers only) */
 static bool nvml_up;
 static bool warned;
 
@@ -82,8 +82,9 @@ static bool start_nvml(void)
 	p_count = (nvml_count_fn)(void *)GetProcAddress(lib, "nvmlDeviceGetCount_v2");
 	p_handle = (nvml_handle_fn)(void *)GetProcAddress(lib, "nvmlDeviceGetHandleByIndex_v2");
 	p_name = (nvml_name_fn)(void *)GetProcAddress(lib, "nvmlDeviceGetName");
-	p_enc = (nvml_enc_fn)(void *)GetProcAddress(lib, "nvmlDeviceGetEncoderUtilization");
-	if (!p_init || !p_shutdown || !p_count || !p_handle || !p_name || !p_enc || p_init() != 0) {
+	p_util[NVENC_LOAD_ENCODER] = (nvml_util_fn)(void *)GetProcAddress(lib, "nvmlDeviceGetEncoderUtilization");
+	p_util[NVENC_LOAD_OFA] = (nvml_util_fn)(void *)GetProcAddress(lib, "nvmlDeviceGetOfaUtilization");
+	if (!p_init || !p_shutdown || !p_count || !p_handle || !p_name || !p_util[NVENC_LOAD_ENCODER] || p_init() != 0) {
 		FreeLibrary(lib);
 		lib = NULL;
 		return false;
@@ -110,30 +111,32 @@ static void poll(void)
 		count = NVENC_LOAD_MAX_GPUS;
 
 	char names[NVENC_LOAD_MAX_GPUS][96];
-	unsigned pct[NVENC_LOAD_MAX_GPUS];
-	bool ok[NVENC_LOAD_MAX_GPUS];
+	unsigned pct[NVENC_LOAD_KINDS][NVENC_LOAD_MAX_GPUS];
+	bool ok[NVENC_LOAD_KINDS][NVENC_LOAD_MAX_GPUS];
+	memset(pct, 0, sizeof(pct));
+	memset(ok, 0, sizeof(ok));
 	for (unsigned i = 0; i < count; i++) {
 		nvmlDevice_t dev = NULL;
-		unsigned util = 0, period = 0;
 		names[i][0] = 0;
-		ok[i] = false;
-		pct[i] = 0;
 		if (p_handle(i, &dev) != 0)
 			continue;
 		if (p_name(dev, names[i], sizeof(names[i])) != 0)
 			snprintf(names[i], sizeof(names[i]), "NVIDIA GPU %u", i);
 		names[i][sizeof(names[i]) - 1] = 0;
-		if (p_enc(dev, &util, &period) == 0) {
-			pct[i] = util > 100 ? 100 : util;
-			ok[i] = true;
+		for (int k = 0; k < NVENC_LOAD_KINDS; k++) {
+			unsigned util = 0, period = 0;
+			if (p_util[k] && p_util[k](dev, &util, &period) == 0) {
+				pct[k][i] = util > 100 ? 100 : util;
+				ok[k][i] = true;
+			}
 		}
 	}
 
 	pthread_mutex_lock(&g.lock);
 	g.count = (int)count;
 	memcpy(g.names, names, sizeof(names[0]) * count);
-	memcpy(g.pct, pct, sizeof(pct[0]) * count);
-	memcpy(g.ok, ok, sizeof(ok[0]) * count);
+	memcpy(g.pct, pct, sizeof(pct));
+	memcpy(g.ok, ok, sizeof(ok));
 	pthread_mutex_unlock(&g.lock);
 }
 
@@ -153,6 +156,8 @@ static void *worker(void *unused)
 				obs_log(LOG_INFO, "[Game PC FPS] GPU encoder load: reading from the NVIDIA driver, %d NVIDIA GPU(s)", n);
 				for (int i = 0; i < n; i++)
 					obs_log(LOG_INFO, "[Game PC FPS]   GPU %d: %s", i, g.names[i]);
+				if (!p_util[NVENC_LOAD_OFA])
+					obs_log(LOG_INFO, "[Game PC FPS] optical flow load: this NVIDIA driver doesn't report it");
 				warned = false;
 			} else {
 				retry_at = os_gettime_ns() + RETRY_NS;
@@ -223,14 +228,14 @@ void nvenc_load_release(void)
 		stop_thread();
 }
 
-bool nvenc_load_get(int gpu, unsigned *percent)
+bool nvenc_load_get(int kind, int gpu, unsigned *percent)
 {
 	bool ok = false;
-	if (!g.ready || gpu < 0)
+	if (!g.ready || gpu < 0 || kind < 0 || kind >= NVENC_LOAD_KINDS)
 		return false;
 	pthread_mutex_lock(&g.lock);
-	if (gpu < g.count && g.ok[gpu]) {
-		*percent = g.pct[gpu];
+	if (gpu < g.count && g.ok[kind][gpu]) {
+		*percent = g.pct[kind][gpu];
 		ok = true;
 	}
 	pthread_mutex_unlock(&g.lock);

@@ -1,10 +1,11 @@
 /*
  * Grouwdi-OBS-OptiFlowFG - live GPU video encoder (NVENC) load.
  *
- * Reads the encoder utilization NVIDIA's driver reports (NVML, nvmlDeviceGetEncoderUtilization)
+ * Reads the encoder and optical flow engine utilization NVIDIA's driver reports (NVML,
+ * nvmlDeviceGetEncoderUtilization / nvmlDeviceGetOfaUtilization)
  * on a small background thread, 4 times a second. nvml.dll comes with the NVIDIA driver and is
- * loaded at run time; nothing of NVIDIA's ships with the plugin. Only the video encoder is
- * measured, not the GPU's 3D/compute load.
+ * loaded at run time; nothing of NVIDIA's ships with the plugin. Only those two hardware
+ * engines are measured, not the GPU's 3D/compute load.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -22,6 +23,8 @@ extern "C" {
 
 #define NVENC_LOAD_MAX_GPUS 8
 
+enum { NVENC_LOAD_ENCODER, NVENC_LOAD_OFA, NVENC_LOAD_KINDS };
+
 void nvenc_load_init(void); /* module load */
 void nvenc_load_free(void); /* module unload */
 
@@ -30,8 +33,10 @@ void nvenc_load_free(void); /* module unload */
 void nvenc_load_acquire(void);
 void nvenc_load_release(void);
 
-/* latest encoder load (0-100) of NVIDIA GPU number gpu; false if there's no reading */
-bool nvenc_load_get(int gpu, unsigned *percent);
+/* latest load (0-100) of the video encoder (NVENC_LOAD_ENCODER) or the optical flow engine
+ * (NVENC_LOAD_OFA, nvmlDeviceGetOfaUtilization, newer drivers only) of NVIDIA GPU number gpu;
+ * false if there's no reading */
+bool nvenc_load_get(int kind, int gpu, unsigned *percent);
 
 /* NVIDIA GPUs found so far (0 until the first reading); name of GPU i into buf */
 int nvenc_load_gpu_count(void);

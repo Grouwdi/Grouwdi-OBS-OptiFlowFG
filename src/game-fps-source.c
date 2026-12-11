@@ -3,7 +3,7 @@
  *
  * Shows, live, how many real (new) frames per second Motion Smoother is getting from
  * the capture card, which is what the game PC is sending, and (optionally) how loaded
- * this PC's GPU video encoder is, as a bar. Text is drawn by private copies of OBS's own
+ * this PC's GPU video encoder and optical flow engine are, as bars. Text is drawn by private copies of OBS's own
  * Text (GDI+) source, the bar and background by OBS's solid-color effect. Meant to sit
  * in a scene that is not streamed and be popped out with a Windowed Projector.
  *
@@ -28,6 +28,8 @@
 #define S_SHOW_ENC "show_encoder"
 #define S_ENC_LABEL "encoder_label"
 #define S_ENC_GPU "encoder_gpu"
+#define S_SHOW_OFA "show_ofa"
+#define S_OFA_LABEL "ofa_label"
 #define S_COL_LOW "bar_color_low"
 #define S_COL_MID "bar_color_mid"
 #define S_COL_HIGH "bar_color_high"
@@ -48,8 +50,8 @@
 struct look {
 	char *label;
 	bool show_gen;
-	bool show_enc;
-	char *enc_label;
+	bool show_bar[NVENC_LOAD_KINDS];  /* encoder, optical flow */
+	char *bar_label[NVENC_LOAD_KINDS];
 	int enc_gpu;
 	uint32_t col_low, col_mid, col_high;
 	char *face;     /* never empty: falls back to Arial */
@@ -60,7 +62,11 @@ struct look {
 	int bk_opacity;
 };
 
-enum { T_FPS, T_ENC_LABEL, T_ENC_PCT, T_COUNT };
+/* children: the FPS text, then a label and a percent per bar */
+#define T_FPS 0
+#define T_LABEL(k) (1 + 2 * (k))
+#define T_PCT(k) (2 + 2 * (k))
+#define T_COUNT (1 + 2 * NVENC_LOAD_KINDS)
 
 struct gfps {
 	obs_source_t *self;
@@ -73,13 +79,14 @@ struct gfps {
 	/* graphics thread */
 	struct look cur; /* the look being drawn */
 	uint64_t next_ns;
-	double enc_shown; /* smoothed encoder load, percent */
-	bool enc_have;    /* there is a reading */
+	double shown_pct[NVENC_LOAD_KINDS]; /* smoothed load, percent */
+	bool have[NVENC_LOAD_KINDS];        /* there is a reading */
 	bool nvenc_ref;
 
 	/* layout, worked out on the graphics thread; width/height read anywhere */
 	volatile uint32_t cx, cy;
-	float pad, bar_x, bar_y, bar_w, bar_h, pct_x, row2_y;
+	float bar_x, bar_w, bar_h, pct_x;
+	float row_y[NVENC_LOAD_KINDS], row_h[NVENC_LOAD_KINDS];
 };
 
 static const char *gfps_name(void *unused)
@@ -91,7 +98,8 @@ static const char *gfps_name(void *unused)
 static void look_free(struct look *l)
 {
 	bfree(l->label);
-	bfree(l->enc_label);
+	for (int k = 0; k < NVENC_LOAD_KINDS; k++)
+		bfree(l->bar_label[k]);
 	bfree(l->face);
 	memset(l, 0, sizeof(*l));
 }
@@ -104,9 +112,14 @@ static void look_read(struct look *l, obs_data_t *settings)
 	memset(l, 0, sizeof(*l));
 	l->label = bstrdup(obs_data_get_string(settings, S_LABEL));
 	l->show_gen = obs_data_get_bool(settings, S_SHOW_GEN);
-	l->show_enc = obs_data_get_bool(settings, S_SHOW_ENC);
-	const char *el = obs_data_get_string(settings, S_ENC_LABEL);
-	l->enc_label = bstrdup(el && *el ? el : obs_module_text("GameFps.EncoderDefaultLabel"));
+	static const char *show_keys[NVENC_LOAD_KINDS] = {S_SHOW_ENC, S_SHOW_OFA};
+	static const char *label_keys[NVENC_LOAD_KINDS] = {S_ENC_LABEL, S_OFA_LABEL};
+	static const char *label_defs[NVENC_LOAD_KINDS] = {"GameFps.EncoderDefaultLabel", "GameFps.OfaDefaultLabel"};
+	for (int k = 0; k < NVENC_LOAD_KINDS; k++) {
+		l->show_bar[k] = obs_data_get_bool(settings, show_keys[k]);
+		const char *bl = obs_data_get_string(settings, label_keys[k]);
+		l->bar_label[k] = bstrdup(bl && *bl ? bl : obs_module_text(label_defs[k]));
+	}
 	l->enc_gpu = (int)obs_data_get_int(settings, S_ENC_GPU);
 	if (l->enc_gpu < 0 || l->enc_gpu >= NVENC_LOAD_MAX_GPUS)
 		l->enc_gpu = 0;
@@ -137,7 +150,8 @@ static void look_copy(struct look *dst, const struct look *src)
 {
 	*dst = *src;
 	dst->label = bstrdup(src->label ? src->label : "");
-	dst->enc_label = bstrdup(src->enc_label ? src->enc_label : "");
+	for (int k = 0; k < NVENC_LOAD_KINDS; k++)
+		dst->bar_label[k] = bstrdup(src->bar_label[k] ? src->bar_label[k] : "");
 	dst->face = bstrdup(src->face ? src->face : "Arial");
 }
 
@@ -211,10 +225,14 @@ static void *gfps_create(obs_data_t *settings, obs_source_t *source)
 	look_copy(&s->cur, &s->look);
 
 	static const char *names[T_COUNT] = {"Game PC FPS text", "Game PC FPS encoder label",
-					     "Game PC FPS encoder percent"};
+					     "Game PC FPS encoder percent", "Game PC FPS optical flow label",
+					     "Game PC FPS optical flow percent"};
 	const char *id = obs_get_latest_input_type_id("text_gdiplus");
 	for (int i = 0; i < T_COUNT; i++) {
-		const char *first = i == T_FPS ? "--" : i == T_ENC_LABEL ? s->cur.enc_label : "--";
+		const char *first = "--";
+		for (int k = 0; k < NVENC_LOAD_KINDS; k++)
+			if (i == T_LABEL(k))
+				first = s->cur.bar_label[k];
 		if (id) {
 			obs_data_t *c = child_settings(&s->cur, first);
 			s->text[i] = obs_source_create_private(id, names[i], c);
@@ -255,38 +273,55 @@ static uint32_t child_h(struct gfps *s, int i)
 	return s->text[i] ? obs_source_get_height(s->text[i]) : 0;
 }
 
-/* size of the whole thing and where the second row goes (graphics thread) */
+/* size of the whole thing and where the bar rows go (graphics thread) */
 static void layout(struct gfps *s)
 {
 	const struct look *l = &s->cur;
 	float size = (float)l->size;
-	float w1 = (float)child_w(s, T_FPS), h1 = (float)child_h(s, T_FPS);
-	s->pad = size * 0.15f;
-	if (!l->show_enc) {
-		s->cx = (uint32_t)(w1 + 0.5f);
-		s->cy = (uint32_t)(h1 + 0.5f);
-		return;
-	}
-	float wl = (float)child_w(s, T_ENC_LABEL), hl = (float)child_h(s, T_ENC_LABEL);
-	/* the percent's slot is as wide as "100%" would be, roughly, so the row doesn't jump */
-	float wp = (float)child_w(s, T_ENC_PCT), hp = (float)child_h(s, T_ENC_PCT);
-	float slot = size * 2.6f;
-	if (wp > slot)
-		slot = wp;
-	float row_h = hl > hp ? hl : hp;
-	if (row_h < size)
-		row_h = size;
+	float pad = size * 0.15f;
+	float w = (float)child_w(s, T_FPS), y = (float)child_h(s, T_FPS);
 
-	s->row2_y = h1;
+	/* bars line up: they start after the widest label shown */
+	float label_w = 0.0f;
+	bool any = false;
+	for (int k = 0; k < NVENC_LOAD_KINDS; k++) {
+		if (!l->show_bar[k])
+			continue;
+		any = true;
+		float wl = (float)child_w(s, T_LABEL(k));
+		if (wl > label_w)
+			label_w = wl;
+	}
 	s->bar_w = size * 6.0f;
 	s->bar_h = size * 0.55f;
-	s->bar_x = wl + s->pad;
-	s->bar_y = s->row2_y + (row_h - s->bar_h) * 0.5f;
-	s->pct_x = s->bar_x + s->bar_w + s->pad;
-	float w2 = s->pct_x + slot;
-	float w = w1 > w2 ? w1 : w2;
+	s->bar_x = label_w + pad;
+	s->pct_x = s->bar_x + s->bar_w + pad;
+	if (any) {
+		/* the percent's slot is about as wide as "100%", so rows don't jump */
+		float slot = size * 2.6f;
+		for (int k = 0; k < NVENC_LOAD_KINDS; k++) {
+			if (!l->show_bar[k])
+				continue;
+			float wp = (float)child_w(s, T_PCT(k));
+			if (wp > slot)
+				slot = wp;
+		}
+		if (s->pct_x + slot > w)
+			w = s->pct_x + slot;
+	}
+	for (int k = 0; k < NVENC_LOAD_KINDS; k++) {
+		if (!l->show_bar[k])
+			continue;
+		float hl = (float)child_h(s, T_LABEL(k)), hp = (float)child_h(s, T_PCT(k));
+		float rh = hl > hp ? hl : hp;
+		if (rh < size)
+			rh = size;
+		s->row_y[k] = y;
+		s->row_h[k] = rh;
+		y += rh;
+	}
 	s->cx = (uint32_t)(w + 0.5f);
-	s->cy = (uint32_t)(s->row2_y + row_h + 0.5f);
+	s->cy = (uint32_t)(y + 0.5f);
 }
 
 static void gfps_tick(void *data, float seconds)
@@ -314,22 +349,24 @@ static void gfps_tick(void *data, float seconds)
 		set_child_text(s, T_FPS, l, t.array ? t.array : "--", changed);
 		dstr_free(&t);
 
-		if (l->show_enc) {
+		for (int k = 0; k < NVENC_LOAD_KINDS; k++) {
+			if (!l->show_bar[k])
+				continue;
 			unsigned raw;
-			if (nvenc_load_get(l->enc_gpu, &raw)) {
-				s->enc_shown = s->enc_have ? sc_live_smooth(s->enc_shown, (double)raw) : (double)raw;
-				s->enc_have = true;
+			if (nvenc_load_get(k, l->enc_gpu, &raw)) {
+				s->shown_pct[k] = s->have[k] ? sc_live_smooth(s->shown_pct[k], (double)raw) : (double)raw;
+				s->have[k] = true;
 			} else {
-				s->enc_have = false;
-				s->enc_shown = 0.0;
+				s->have[k] = false;
+				s->shown_pct[k] = 0.0;
 			}
 			char pct[16];
-			if (s->enc_have)
-				snprintf(pct, sizeof(pct), "%.0f%%", s->enc_shown);
+			if (s->have[k])
+				snprintf(pct, sizeof(pct), "%.0f%%", s->shown_pct[k]);
 			else
 				snprintf(pct, sizeof(pct), "--");
-			set_child_text(s, T_ENC_LABEL, l, l->enc_label, changed);
-			set_child_text(s, T_ENC_PCT, l, pct, changed);
+			set_child_text(s, T_LABEL(k), l, l->bar_label[k], changed);
+			set_child_text(s, T_PCT(k), l, pct, changed);
 		}
 	}
 	layout(s);
@@ -387,24 +424,26 @@ static void gfps_render(void *data, gs_effect_t *effect)
 		draw_rect(0.0f, 0.0f, (float)s->cx, (float)s->cy, a << 24);
 	}
 	render_child_at(s->text[T_FPS], 0.0f, 0.0f);
-	if (!l->show_enc)
-		return;
-
-	render_child_at(s->text[T_ENC_LABEL], 0.0f, s->row2_y);
 
 	float edge = l->outline ? (float)(l->size >= 48 ? 3 : 2) : 0.0f;
-	if (edge > 0.0f)
-		draw_rect(s->bar_x - edge, s->bar_y - edge, s->bar_w + 2 * edge, s->bar_h + 2 * edge, BAR_EDGE);
-	draw_rect(s->bar_x, s->bar_y, s->bar_w, s->bar_h, BAR_TRACK);
-	if (s->enc_have) {
-		float fill = s->bar_w * (float)(s->enc_shown / 100.0);
-		draw_rect(s->bar_x, s->bar_y, fill, s->bar_h,
-			  sc_live_load_color(s->enc_shown, l->col_low, l->col_mid, l->col_high));
-	}
+	for (int k = 0; k < NVENC_LOAD_KINDS; k++) {
+		if (!l->show_bar[k])
+			continue;
+		float y = s->row_y[k], rh = s->row_h[k];
+		float hl = (float)child_h(s, T_LABEL(k)), hp = (float)child_h(s, T_PCT(k));
+		render_child_at(s->text[T_LABEL(k)], 0.0f, y + (rh - hl) * 0.5f);
 
-	float hp = (float)child_h(s, T_ENC_PCT), hl = (float)child_h(s, T_ENC_LABEL);
-	float row_h = hl > hp ? hl : hp;
-	render_child_at(s->text[T_ENC_PCT], s->pct_x, s->row2_y + (row_h - hp) * 0.5f);
+		float by = y + (rh - s->bar_h) * 0.5f;
+		if (edge > 0.0f)
+			draw_rect(s->bar_x - edge, by - edge, s->bar_w + 2 * edge, s->bar_h + 2 * edge, BAR_EDGE);
+		draw_rect(s->bar_x, by, s->bar_w, s->bar_h, BAR_TRACK);
+		if (s->have[k]) {
+			float fill = s->bar_w * (float)(s->shown_pct[k] / 100.0);
+			draw_rect(s->bar_x, by, fill, s->bar_h,
+				  sc_live_load_color(s->shown_pct[k], l->col_low, l->col_mid, l->col_high));
+		}
+		render_child_at(s->text[T_PCT(k)], s->pct_x, y + (rh - hp) * 0.5f);
+	}
 }
 
 static uint32_t gfps_width(void *data)
@@ -425,6 +464,8 @@ static void gfps_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, S_SHOW_GEN, false);
 	obs_data_set_default_bool(settings, S_SHOW_ENC, true);
 	obs_data_set_default_string(settings, S_ENC_LABEL, obs_module_text("GameFps.EncoderDefaultLabel"));
+	obs_data_set_default_bool(settings, S_SHOW_OFA, true);
+	obs_data_set_default_string(settings, S_OFA_LABEL, obs_module_text("GameFps.OfaDefaultLabel"));
 	obs_data_set_default_int(settings, S_ENC_GPU, 0);
 	obs_data_set_default_int(settings, S_COL_LOW, DEF_COL_LOW);
 	obs_data_set_default_int(settings, S_COL_MID, DEF_COL_MID);
@@ -452,6 +493,8 @@ static obs_properties_t *gfps_properties(void *data)
 
 	obs_properties_add_bool(p, S_SHOW_ENC, obs_module_text("GameFps.ShowEncoder"));
 	obs_properties_add_text(p, S_ENC_LABEL, obs_module_text("GameFps.EncoderLabel"), OBS_TEXT_DEFAULT);
+	obs_properties_add_bool(p, S_SHOW_OFA, obs_module_text("GameFps.ShowOfa"));
+	obs_properties_add_text(p, S_OFA_LABEL, obs_module_text("GameFps.OfaLabel"), OBS_TEXT_DEFAULT);
 	obs_property_t *gpu = obs_properties_add_list(p, S_ENC_GPU, obs_module_text("GameFps.EncoderGpu"),
 						      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	int n = nvenc_load_gpu_count();
