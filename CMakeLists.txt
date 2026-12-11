@@ -41,7 +41,7 @@ target_sources(
 )
 
 if(OS_WINDOWS)
-  target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/motion-smoother-filter.c src/sc-gpu.c src/sc-png.c src/game-fps-source.c)
+  target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/motion-smoother-filter.c src/sc-gpu.c src/sc-png.c src/game-fps-source.c src/nvenc-load.c)
   target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE third_party/cuda-shim third_party/ffnvcodec third_party/nvof)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE dxguid advapi32)
 endif()

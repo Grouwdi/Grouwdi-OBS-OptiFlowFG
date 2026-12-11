@@ -10,6 +10,9 @@
 #include <plugin-support.h>
 
 #include "sc-live.h"
+#ifdef _WIN32
+#include "nvenc-load.h"
+#endif
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
@@ -28,6 +31,9 @@ MODULE_EXPORT const char *obs_module_description(void)
 bool obs_module_load(void)
 {
 	sc_live_init();
+#ifdef _WIN32
+	nvenc_load_init();
+#endif
 	obs_register_source(&capture_smoother_filter);
 #ifdef _WIN32
 	obs_register_source(&motion_smoother_filter);
@@ -39,6 +45,9 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+#ifdef _WIN32
+	nvenc_load_free();
+#endif
 	sc_live_free();
 	obs_log(LOG_INFO, "unloaded");
 }

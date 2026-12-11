@@ -2,9 +2,10 @@
  * Grouwdi-OBS-OptiFlowFG - "Game PC FPS" source.
  *
  * Shows, live, how many real (new) frames per second Motion Smoother is getting from
- * the capture card, which is what the game PC is sending. Drawn by a private copy of
- * OBS's own Text (GDI+) source, so it looks and renders like any text source. Meant to
- * sit in a scene that is not streamed and be popped out with a Windowed Projector.
+ * the capture card, which is what the game PC is sending, and (optionally) how loaded
+ * this PC's GPU video encoder is, as a bar. Text is drawn by private copies of OBS's own
+ * Text (GDI+) source, the bar and background by OBS's solid-color effect. Meant to sit
+ * in a scene that is not streamed and be popped out with a Windowed Projector.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -12,6 +13,7 @@
  * (at your option) any later version.
  */
 #include <obs-module.h>
+#include <graphics/vec4.h>
 #include <util/platform.h>
 #include <util/dstr.h>
 #include <util/threading.h>
@@ -19,9 +21,16 @@
 #include <plugin-support.h>
 
 #include "sc-live.h"
+#include "nvenc-load.h"
 
 #define S_LABEL "label"
 #define S_SHOW_GEN "show_generated"
+#define S_SHOW_ENC "show_encoder"
+#define S_ENC_LABEL "encoder_label"
+#define S_ENC_GPU "encoder_gpu"
+#define S_COL_LOW "bar_color_low"
+#define S_COL_MID "bar_color_mid"
+#define S_COL_HIGH "bar_color_high"
 #define S_FONT "font"
 #define S_COLOR "color"
 #define S_OUTLINE "outline"
@@ -29,25 +38,48 @@
 
 #define REFRESH_NS 250000000ULL /* re-check the numbers 4 times a second */
 
+/* colors are 0xAABBGGRR, as OBS color properties store them */
+#define DEF_COL_LOW 0xFF53C800  /* green  #00C853 */
+#define DEF_COL_MID 0xFF00C4FF  /* yellow #FFC400 */
+#define DEF_COL_HIGH 0xFF303BFF /* red    #FF3B30 */
+#define BAR_TRACK 0xFF404040    /* empty part of the bar */
+#define BAR_EDGE 0xFF000000
+
 struct look {
 	char *label;
 	bool show_gen;
+	bool show_enc;
+	char *enc_label;
+	int enc_gpu;
+	uint32_t col_low, col_mid, col_high;
 	char *face;     /* never empty: falls back to Arial */
 	int size;       /* never 0: falls back to 96 */
 	int64_t flags;  /* OBS_FONT_BOLD etc. */
-	uint32_t color; /* 0xBBGGRR, as OBS color properties store it */
+	uint32_t color; /* 0xBBGGRR */
 	bool outline;
 	int bk_opacity;
 };
 
+enum { T_FPS, T_ENC_LABEL, T_ENC_PCT, T_COUNT };
+
 struct gfps {
 	obs_source_t *self;
-	obs_source_t *text; /* private Text (GDI+) child; only touched on the graphics thread after create */
+	obs_source_t *text[T_COUNT]; /* private Text (GDI+) children; updated on the graphics thread */
+	char *shown[T_COUNT];        /* text each child is showing (graphics thread) */
 	pthread_mutex_t lock;
-	struct look look;  /* latest settings (written by update on any thread, under lock) */
+	struct look look;  /* latest settings (written by update, under lock) */
 	bool look_changed; /* under lock */
-	char *shown;       /* text currently on screen (graphics thread) */
+
+	/* graphics thread */
+	struct look cur; /* the look being drawn */
 	uint64_t next_ns;
+	double enc_shown; /* smoothed encoder load, percent */
+	bool enc_have;    /* there is a reading */
+	bool nvenc_ref;
+
+	/* layout, worked out on the graphics thread; width/height read anywhere */
+	volatile uint32_t cx, cy;
+	float pad, bar_x, bar_y, bar_w, bar_h, pct_x, row2_y;
 };
 
 static const char *gfps_name(void *unused)
@@ -59,15 +91,9 @@ static const char *gfps_name(void *unused)
 static void look_free(struct look *l)
 {
 	bfree(l->label);
+	bfree(l->enc_label);
 	bfree(l->face);
 	memset(l, 0, sizeof(*l));
-}
-
-static void look_copy(struct look *dst, const struct look *src)
-{
-	*dst = *src;
-	dst->label = bstrdup(src->label ? src->label : "");
-	dst->face = bstrdup(src->face ? src->face : "Arial");
 }
 
 /* read our settings into plain values, with safe fallbacks for the font (the GDI+ text
@@ -75,11 +101,18 @@ static void look_copy(struct look *dst, const struct look *src)
  * measuring text, so we always hand it a real face and size) */
 static void look_read(struct look *l, obs_data_t *settings)
 {
+	memset(l, 0, sizeof(*l));
 	l->label = bstrdup(obs_data_get_string(settings, S_LABEL));
 	l->show_gen = obs_data_get_bool(settings, S_SHOW_GEN);
-	l->face = NULL;
-	l->size = 0;
-	l->flags = 0;
+	l->show_enc = obs_data_get_bool(settings, S_SHOW_ENC);
+	const char *el = obs_data_get_string(settings, S_ENC_LABEL);
+	l->enc_label = bstrdup(el && *el ? el : obs_module_text("GameFps.EncoderDefaultLabel"));
+	l->enc_gpu = (int)obs_data_get_int(settings, S_ENC_GPU);
+	if (l->enc_gpu < 0 || l->enc_gpu >= NVENC_LOAD_MAX_GPUS)
+		l->enc_gpu = 0;
+	l->col_low = (uint32_t)obs_data_get_int(settings, S_COL_LOW) | 0xFF000000;
+	l->col_mid = (uint32_t)obs_data_get_int(settings, S_COL_MID) | 0xFF000000;
+	l->col_high = (uint32_t)obs_data_get_int(settings, S_COL_HIGH) | 0xFF000000;
 	obs_data_t *font = obs_data_get_obj(settings, S_FONT);
 	if (font) {
 		const char *face = obs_data_get_string(font, "face");
@@ -100,7 +133,16 @@ static void look_read(struct look *l, obs_data_t *settings)
 		l->bk_opacity = 60;
 }
 
-/* the child's settings: every value set explicitly (no shared or default-only objects) */
+static void look_copy(struct look *dst, const struct look *src)
+{
+	*dst = *src;
+	dst->label = bstrdup(src->label ? src->label : "");
+	dst->enc_label = bstrdup(src->enc_label ? src->enc_label : "");
+	dst->face = bstrdup(src->face ? src->face : "Arial");
+}
+
+/* a child's settings: every value set explicitly (no shared or default-only objects); the
+ * background is drawn by us behind everything, so the children's own is off */
 static obs_data_t *child_settings(const struct look *l, const char *text)
 {
 	obs_data_t *c = obs_data_create();
@@ -117,13 +159,13 @@ static obs_data_t *child_settings(const struct look *l, const char *text)
 	obs_data_set_int(c, "outline_color", 0x000000);
 	obs_data_set_int(c, "outline_opacity", 100);
 	obs_data_set_int(c, "bk_color", 0x000000);
-	obs_data_set_int(c, "bk_opacity", l->bk_opacity);
+	obs_data_set_int(c, "bk_opacity", 0);
 	obs_data_set_bool(c, "antialiasing", true);
 	obs_data_set_string(c, "text", text && *text ? text : "--");
 	return c;
 }
 
-static void build_text(const struct look *l, struct dstr *out, uint64_t now)
+static void build_fps_text(const struct look *l, struct dstr *out, uint64_t now)
 {
 	struct sc_live_rates r;
 	if (!sc_live_get(&r, now)) {
@@ -133,6 +175,19 @@ static void build_text(const struct look *l, struct dstr *out, uint64_t now)
 	dstr_printf(out, "%s%.0f", l->label, r.real_fps);
 	if (l->show_gen)
 		dstr_catf(out, "\n%s%.0f", obs_module_text("GameFps.GeneratedLine"), r.gen_fps);
+}
+
+static void set_child_text(struct gfps *s, int i, const struct look *l, const char *txt, bool force)
+{
+	if (!s->text[i])
+		return;
+	if (!force && s->shown[i] && strcmp(s->shown[i], txt) == 0)
+		return;
+	obs_data_t *c = child_settings(l, txt);
+	obs_source_update(s->text[i], c);
+	obs_data_release(c);
+	bfree(s->shown[i]);
+	s->shown[i] = bstrdup(txt);
 }
 
 static void gfps_update(void *data, obs_data_t *settings)
@@ -153,27 +208,85 @@ static void *gfps_create(obs_data_t *settings, obs_source_t *source)
 	s->self = source;
 	pthread_mutex_init(&s->lock, NULL);
 	look_read(&s->look, settings);
+	look_copy(&s->cur, &s->look);
 
+	static const char *names[T_COUNT] = {"Game PC FPS text", "Game PC FPS encoder label",
+					     "Game PC FPS encoder percent"};
 	const char *id = obs_get_latest_input_type_id("text_gdiplus");
-	if (id) {
-		obs_data_t *c = child_settings(&s->look, "--");
-		s->text = obs_source_create_private(id, "Game PC FPS text", c);
-		obs_data_release(c);
+	for (int i = 0; i < T_COUNT; i++) {
+		const char *first = i == T_FPS ? "--" : i == T_ENC_LABEL ? s->cur.enc_label : "--";
+		if (id) {
+			obs_data_t *c = child_settings(&s->cur, first);
+			s->text[i] = obs_source_create_private(id, names[i], c);
+			obs_data_release(c);
+		}
+		s->shown[i] = bstrdup(first && *first ? first : "--");
 	}
-	if (!s->text)
+	if (!s->text[T_FPS])
 		obs_log(LOG_WARNING, "[Game PC FPS] OBS's Text (GDI+) source isn't available, so nothing can be shown");
-	s->shown = bstrdup("--");
+
+	nvenc_load_acquire();
+	s->nvenc_ref = true;
 	return s;
 }
 
 static void gfps_destroy(void *data)
 {
 	struct gfps *s = data;
-	obs_source_release(s->text);
+	if (s->nvenc_ref)
+		nvenc_load_release();
+	for (int i = 0; i < T_COUNT; i++) {
+		obs_source_release(s->text[i]);
+		bfree(s->shown[i]);
+	}
 	look_free(&s->look);
+	look_free(&s->cur);
 	pthread_mutex_destroy(&s->lock);
-	bfree(s->shown);
 	bfree(s);
+}
+
+static uint32_t child_w(struct gfps *s, int i)
+{
+	return s->text[i] ? obs_source_get_width(s->text[i]) : 0;
+}
+
+static uint32_t child_h(struct gfps *s, int i)
+{
+	return s->text[i] ? obs_source_get_height(s->text[i]) : 0;
+}
+
+/* size of the whole thing and where the second row goes (graphics thread) */
+static void layout(struct gfps *s)
+{
+	const struct look *l = &s->cur;
+	float size = (float)l->size;
+	float w1 = (float)child_w(s, T_FPS), h1 = (float)child_h(s, T_FPS);
+	s->pad = size * 0.15f;
+	if (!l->show_enc) {
+		s->cx = (uint32_t)(w1 + 0.5f);
+		s->cy = (uint32_t)(h1 + 0.5f);
+		return;
+	}
+	float wl = (float)child_w(s, T_ENC_LABEL), hl = (float)child_h(s, T_ENC_LABEL);
+	/* the percent's slot is as wide as "100%" would be, roughly, so the row doesn't jump */
+	float wp = (float)child_w(s, T_ENC_PCT), hp = (float)child_h(s, T_ENC_PCT);
+	float slot = size * 2.6f;
+	if (wp > slot)
+		slot = wp;
+	float row_h = hl > hp ? hl : hp;
+	if (row_h < size)
+		row_h = size;
+
+	s->row2_y = h1;
+	s->bar_w = size * 6.0f;
+	s->bar_h = size * 0.55f;
+	s->bar_x = wl + s->pad;
+	s->bar_y = s->row2_y + (row_h - s->bar_h) * 0.5f;
+	s->pct_x = s->bar_x + s->bar_w + s->pad;
+	float w2 = s->pct_x + slot;
+	float w = w1 > w2 ? w1 : w2;
+	s->cx = (uint32_t)(w + 0.5f);
+	s->cy = (uint32_t)(s->row2_y + row_h + 0.5f);
 }
 
 static void gfps_tick(void *data, float seconds)
@@ -182,59 +295,145 @@ static void gfps_tick(void *data, float seconds)
 	struct gfps *s = data;
 	uint64_t now = os_gettime_ns();
 
-	struct look l;
 	bool changed;
 	pthread_mutex_lock(&s->lock);
 	changed = s->look_changed;
 	s->look_changed = false;
-	look_copy(&l, &s->look);
+	if (changed) {
+		look_free(&s->cur);
+		look_copy(&s->cur, &s->look);
+	}
 	pthread_mutex_unlock(&s->lock);
 
 	if (changed || now >= s->next_ns) {
 		s->next_ns = now + REFRESH_NS;
+		const struct look *l = &s->cur;
+
 		struct dstr t = {0};
-		build_text(&l, &t, now);
-		const char *txt = t.array ? t.array : "--";
-		if (s->text && (changed || !s->shown || strcmp(s->shown, txt) != 0)) {
-			obs_data_t *c = child_settings(&l, txt);
-			obs_source_update(s->text, c);
-			obs_data_release(c);
-			bfree(s->shown);
-			s->shown = bstrdup(txt);
-		}
+		build_fps_text(l, &t, now);
+		set_child_text(s, T_FPS, l, t.array ? t.array : "--", changed);
 		dstr_free(&t);
+
+		if (l->show_enc) {
+			unsigned raw;
+			if (nvenc_load_get(l->enc_gpu, &raw)) {
+				s->enc_shown = s->enc_have ? sc_live_smooth(s->enc_shown, (double)raw) : (double)raw;
+				s->enc_have = true;
+			} else {
+				s->enc_have = false;
+				s->enc_shown = 0.0;
+			}
+			char pct[16];
+			if (s->enc_have)
+				snprintf(pct, sizeof(pct), "%.0f%%", s->enc_shown);
+			else
+				snprintf(pct, sizeof(pct), "--");
+			set_child_text(s, T_ENC_LABEL, l, l->enc_label, changed);
+			set_child_text(s, T_ENC_PCT, l, pct, changed);
+		}
 	}
-	look_free(&l);
+	layout(s);
+}
+
+static void draw_rect(float x, float y, float w, float h, uint32_t rgba)
+{
+	if (w < 1.0f || h < 1.0f)
+		return;
+	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
+	gs_eparam_t *color = gs_effect_get_param_by_name(solid, "color");
+	gs_technique_t *tech = gs_effect_get_technique(solid, "Solid");
+
+	/* as OBS's Color Source does: linear path for correct alpha blending */
+	struct vec4 c;
+	const bool linear_srgb = gs_get_linear_srgb() || (rgba >> 24) < 0xFF;
+	if (linear_srgb)
+		vec4_from_rgba_srgb(&c, rgba);
+	else
+		vec4_from_rgba(&c, rgba);
+	const bool previous = gs_framebuffer_srgb_enabled();
+	gs_enable_framebuffer_srgb(linear_srgb);
+
+	gs_effect_set_vec4(color, &c);
+	gs_matrix_push();
+	gs_matrix_translate3f(x, y, 0.0f);
+	gs_technique_begin(tech);
+	gs_technique_begin_pass(tech, 0);
+	gs_draw_quadf(NULL, 0, w, h);
+	gs_technique_end_pass(tech);
+	gs_technique_end(tech);
+	gs_matrix_pop();
+
+	gs_enable_framebuffer_srgb(previous);
+}
+
+static void render_child_at(obs_source_t *child, float x, float y)
+{
+	if (!child)
+		return;
+	gs_matrix_push();
+	gs_matrix_translate3f(x, y, 0.0f);
+	obs_source_video_render(child);
+	gs_matrix_pop();
 }
 
 static void gfps_render(void *data, gs_effect_t *effect)
 {
 	UNUSED_PARAMETER(effect);
 	struct gfps *s = data;
-	if (s->text)
-		obs_source_video_render(s->text);
+	const struct look *l = &s->cur;
+
+	if (l->bk_opacity > 0) {
+		uint32_t a = (uint32_t)(l->bk_opacity * 255 / 100);
+		draw_rect(0.0f, 0.0f, (float)s->cx, (float)s->cy, a << 24);
+	}
+	render_child_at(s->text[T_FPS], 0.0f, 0.0f);
+	if (!l->show_enc)
+		return;
+
+	render_child_at(s->text[T_ENC_LABEL], 0.0f, s->row2_y);
+
+	float edge = l->outline ? (float)(l->size >= 48 ? 3 : 2) : 0.0f;
+	if (edge > 0.0f)
+		draw_rect(s->bar_x - edge, s->bar_y - edge, s->bar_w + 2 * edge, s->bar_h + 2 * edge, BAR_EDGE);
+	draw_rect(s->bar_x, s->bar_y, s->bar_w, s->bar_h, BAR_TRACK);
+	if (s->enc_have) {
+		float fill = s->bar_w * (float)(s->enc_shown / 100.0);
+		draw_rect(s->bar_x, s->bar_y, fill, s->bar_h,
+			  sc_live_load_color(s->enc_shown, l->col_low, l->col_mid, l->col_high));
+	}
+
+	float hp = (float)child_h(s, T_ENC_PCT), hl = (float)child_h(s, T_ENC_LABEL);
+	float row_h = hl > hp ? hl : hp;
+	render_child_at(s->text[T_ENC_PCT], s->pct_x, s->row2_y + (row_h - hp) * 0.5f);
 }
 
 static uint32_t gfps_width(void *data)
 {
 	struct gfps *s = data;
-	return s->text ? obs_source_get_width(s->text) : 0;
+	return s->cx;
 }
 
 static uint32_t gfps_height(void *data)
 {
 	struct gfps *s = data;
-	return s->text ? obs_source_get_height(s->text) : 0;
+	return s->cy;
 }
 
 static void gfps_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, S_LABEL, obs_module_text("GameFps.DefaultLabel"));
 	obs_data_set_default_bool(settings, S_SHOW_GEN, false);
+	obs_data_set_default_bool(settings, S_SHOW_ENC, true);
+	obs_data_set_default_string(settings, S_ENC_LABEL, obs_module_text("GameFps.EncoderDefaultLabel"));
+	obs_data_set_default_int(settings, S_ENC_GPU, 0);
+	obs_data_set_default_int(settings, S_COL_LOW, DEF_COL_LOW);
+	obs_data_set_default_int(settings, S_COL_MID, DEF_COL_MID);
+	obs_data_set_default_int(settings, S_COL_HIGH, DEF_COL_HIGH);
 	obs_data_t *font = obs_data_create();
-	obs_data_set_default_string(font, "face", "Arial");
-	obs_data_set_default_string(font, "style", "Bold");
-	obs_data_set_default_int(font, "size", 96);
+	obs_data_set_string(font, "face", "Arial");
+	obs_data_set_string(font, "style", "Bold");
+	obs_data_set_int(font, "size", 96);
+	obs_data_set_int(font, "flags", OBS_FONT_BOLD);
 	obs_data_set_default_obj(settings, S_FONT, font);
 	obs_data_release(font);
 	obs_data_set_default_int(settings, S_COLOR, 0xFFFFFFFF);
@@ -250,6 +449,27 @@ static obs_properties_t *gfps_properties(void *data)
 	obs_property_text_set_info_word_wrap(info, true);
 	obs_properties_add_text(p, S_LABEL, obs_module_text("GameFps.Label"), OBS_TEXT_DEFAULT);
 	obs_properties_add_bool(p, S_SHOW_GEN, obs_module_text("GameFps.ShowGenerated"));
+
+	obs_properties_add_bool(p, S_SHOW_ENC, obs_module_text("GameFps.ShowEncoder"));
+	obs_properties_add_text(p, S_ENC_LABEL, obs_module_text("GameFps.EncoderLabel"), OBS_TEXT_DEFAULT);
+	obs_property_t *gpu = obs_properties_add_list(p, S_ENC_GPU, obs_module_text("GameFps.EncoderGpu"),
+						      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	int n = nvenc_load_gpu_count();
+	if (n <= 0) {
+		obs_property_list_add_int(gpu, obs_module_text("GameFps.EncoderGpuFirst"), 0);
+	} else {
+		for (int i = 0; i < n; i++) {
+			char name[96], item[128];
+			if (!nvenc_load_gpu_name(i, name, sizeof(name)))
+				snprintf(name, sizeof(name), "NVIDIA GPU");
+			snprintf(item, sizeof(item), "%d: %s", i, name);
+			obs_property_list_add_int(gpu, item, i);
+		}
+	}
+	obs_properties_add_color(p, S_COL_LOW, obs_module_text("GameFps.BarLow"));
+	obs_properties_add_color(p, S_COL_MID, obs_module_text("GameFps.BarMid"));
+	obs_properties_add_color(p, S_COL_HIGH, obs_module_text("GameFps.BarHigh"));
+
 	obs_properties_add_font(p, S_FONT, obs_module_text("GameFps.Font"));
 	obs_properties_add_color(p, S_COLOR, obs_module_text("GameFps.Color"));
 	obs_properties_add_bool(p, S_OUTLINE, obs_module_text("GameFps.Outline"));
@@ -260,8 +480,9 @@ static obs_properties_t *gfps_properties(void *data)
 static void gfps_enum_active(void *data, obs_source_enum_proc_t cb, void *param)
 {
 	struct gfps *s = data;
-	if (s->text)
-		cb(s->self, s->text, param);
+	for (int i = 0; i < T_COUNT; i++)
+		if (s->text[i])
+			cb(s->self, s->text[i], param);
 }
 
 struct obs_source_info game_fps_source = {
