@@ -291,13 +291,18 @@ static long long g_set_delay = 4;
 static long long g_set_ghost = 1;
 static long long g_set_fill = 2;
 static long long g_set_grid = 4;
+/* MH_GPU_AHEAD=2 runs every scenario with the GPU working 2 frames ahead; the delay is
+ * raised by one so the engine sees exactly as far ahead as in the normal run */
+static long long g_set_ahead = 1;
 long long obs_data_get_int(obs_data_t *d, const char *n)
 {
 	(void)d;
 	if (!strcmp(n, "ghost_vs_smooth"))
 		return g_set_ghost;
 	if (!strcmp(n, "delay_frames"))
-		return g_set_delay;
+		return g_set_delay + g_set_ahead - 1;
+	if (!strcmp(n, "gpu_frames_ahead"))
+		return g_set_ahead;
 	if (!strcmp(n, "fill_max_repeats"))
 		return g_set_fill;
 	if (!strcmp(n, "flow_detail"))
@@ -457,6 +462,14 @@ void gs_stagesurface_unmap(gs_stagesurf_t *st) { (void)st; }
 #define FH 720
 #define OW ((FW + 3) / 4)
 #define OH ((FH + 3) / 4)
+struct mjob {
+	bool sub_flow, sub_gray, sub_counted, sub_reduced, sub_full, sub_gray_host;
+	int sub_cur;
+	uint32_t count;
+	uint8_t thumb[SC_THUMB_W * SC_THUMB_H];
+	uint8_t fwd[FW * 4 * FH], bwd[FW * 4 * FH], afwd[FW * 4 * FH], abwd[FW * 4 * FH];
+	uint8_t gray[2][FW * FH];
+};
 struct sc_gpu {
 	int cur, ref;
 	double pos[2]; /* position of the gray frame in each input slot */
@@ -479,6 +492,9 @@ struct sc_gpu {
 	bool dg_prev, sub_counted, sub_reduced, sub_full, sub_gray_host;
 	uint32_t count;
 	uint8_t afwd[FW * 4 * FH], abwd[FW * 4 * FH];
+	/* queued jobs: each submit's results are copied here, collect reads the oldest */
+	int depth, wj, rj, inflight, last_cur;
+	struct mjob *job[SC_GPU_MAX_DEPTH];
 };
 static uint8_t g_tex_row[8192 * 2];
 static double g_fw_scale = 1.0; /* flow width in use / FW: the engine reports motion in its own pixels */
@@ -545,6 +561,10 @@ struct sc_gpu *sc_gpu_create(void *d, void *gt, void *tt, uint32_t fw, uint32_t 
 	*why = SC_GPU_FAIL_OTHER;
 	struct sc_gpu *g = calloc(1, sizeof(*g));
 	g->ref = -1;
+	g->depth = 1;
+	g->last_cur = -1;
+	for (int j = 0; j < SC_GPU_MAX_DEPTH; j++)
+		g->job[j] = calloc(1, sizeof(struct mjob));
 	g->grid = grid;
 	if (grid < g_mock_finest) {
 		g->grid = 4;
@@ -556,7 +576,28 @@ struct sc_gpu *sc_gpu_create(void *d, void *gt, void *tt, uint32_t fw, uint32_t 
 	g_oh = (fh + g->grid - 1) / g->grid;
 	return g;
 }
-void sc_gpu_destroy(struct sc_gpu *g) { free(g); }
+static int g_max_inflight, g_overqueued;
+void sc_gpu_destroy(struct sc_gpu *g)
+{
+	if (!g)
+		return;
+	for (int j = 0; j < SC_GPU_MAX_DEPTH; j++)
+		free(g->job[j]);
+	free(g);
+}
+int sc_gpu_set_depth(struct sc_gpu *g, int depth)
+{
+	if (g->inflight)
+		return g->depth;
+	g->depth = depth >= 2 ? 2 : 1;
+	g->wj = g->rj = 0;
+	g->ref = -1;
+	g->cur = 0;
+	g->last_cur = -1;
+	return g->depth;
+}
+int sc_gpu_depth(const struct sc_gpu *g) { return g->depth; }
+int sc_gpu_inflight(const struct sc_gpu *g) { return g->inflight; }
 uint32_t sc_gpu_grid(const struct sc_gpu *g) { return g->grid; }
 static bool g_mock_direct = true; /* CUDA accepts the flow textures */
 static int g_direct_copies;
@@ -591,6 +632,14 @@ bool sc_gpu_checks_on(const struct sc_gpu *g) { return g->checks; }
 bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 {
 	g_submits++;
+	if (g->inflight >= g->depth) {
+		g_overqueued++;
+		return false;
+	}
+	if (g->depth > 1) {
+		g->ref = g->last_cur;
+		g->cur = g->last_cur >= 0 ? 1 - g->last_cur : 0;
+	}
 	g->pos[g->cur] = g_world_pos;
 	g->content[g->cur] = g_world_content;
 	memset(g->thumb, (uint8_t)(g_world_content * 37 + 11), sizeof(g->thumb));
@@ -672,36 +721,63 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 			memset(g->bwd, 0xEE, sizeof(g->bwd));
 		}
 	}
+	/* the job's results, as they would land in its own host buffers */
+	struct mjob *jb = g->job[g->wj];
+	jb->sub_flow = g->sub_flow;
+	jb->sub_gray = g->sub_gray;
+	jb->sub_counted = g->sub_counted;
+	jb->sub_reduced = g->sub_reduced;
+	jb->sub_full = g->sub_full;
+	jb->sub_gray_host = g->sub_gray_host;
+	jb->sub_cur = g->sub_cur;
+	jb->count = g->count;
+	memcpy(jb->thumb, g->thumb, sizeof(jb->thumb));
+	memcpy(jb->fwd, g->fwd, sizeof(jb->fwd));
+	memcpy(jb->bwd, g->bwd, sizeof(jb->bwd));
+	memcpy(jb->afwd, g->afwd, sizeof(jb->afwd));
+	memcpy(jb->abwd, g->abwd, sizeof(jb->abwd));
+	memcpy(jb->gray, g->gray, sizeof(jb->gray));
+	g->last_cur = g->cur;
+	g->wj = (g->wj + 1) % SC_GPU_MAX_DEPTH;
+	g->inflight++;
+	if (g->inflight > g_max_inflight)
+		g_max_inflight = g->inflight;
 	g->submitted = true;
 	return true;
 }
 bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 {
 	memset(r, 0, sizeof(*r));
-	if (!g->submitted)
+	if (g->inflight <= 0)
 		return false;
-	g->submitted = false;
-	r->thumb = g->thumb;
-	r->has_flow = g->sub_flow;
-	r->fwd = g->sub_flow && g->sub_full ? g->fwd : NULL;
-	r->bwd = g->sub_flow && g->sub_full ? g->bwd : NULL;
+	struct mjob *jb = g->job[g->rj];
+	g->rj = (g->rj + 1) % SC_GPU_MAX_DEPTH;
+	g->inflight--;
+	g->sub_cur = jb->sub_cur;
+	g->sub_flow = jb->sub_flow;
+	r->thumb = jb->thumb;
+	r->has_flow = jb->sub_flow;
+	r->fwd = jb->sub_flow && jb->sub_full ? jb->fwd : NULL;
+	r->bwd = jb->sub_flow && jb->sub_full ? jb->bwd : NULL;
 	r->flow_pitch = (size_t)g_ow * 4;
 	r->ow = g_ow;
 	r->oh = g_oh;
-	r->has_avg = g->sub_flow && g->sub_reduced;
-	r->avg_fwd = r->has_avg ? g->afwd : NULL;
-	r->avg_bwd = r->has_avg ? g->abwd : NULL;
-	r->has_changed = g->sub_counted;
-	r->changed = g->count;
+	r->has_avg = jb->sub_flow && jb->sub_reduced;
+	r->avg_fwd = r->has_avg ? jb->afwd : NULL;
+	r->avg_bwd = r->has_avg ? jb->abwd : NULL;
+	r->has_changed = jb->sub_counted;
+	r->changed = jb->count;
 	r->was_ready = true;
 	r->wait_ms = g_mock_wait_ms;
-	r->has_gray = g->sub_gray;
-	r->gray_prev = g->gray[0];
-	r->gray_cur = g->sub_gray_host ? g->gray[1] : NULL;
+	r->has_gray = jb->sub_gray;
+	r->gray_prev = jb->gray[0];
+	r->gray_cur = jb->sub_gray_host ? jb->gray[1] : NULL;
 	return true;
 }
 void sc_gpu_commit(struct sc_gpu *g, bool was_new)
 {
+	if (g->depth > 1)
+		return;
 	if (was_new) {
 		g->ref = g->sub_cur;
 		g->cur = 1 - g->sub_cur;
@@ -713,6 +789,7 @@ void sc_gpu_drop_reference(struct sc_gpu *g)
 {
 	g->ref = -1;
 	g->cur = 0;
+	g->last_cur = -1;
 }
 const char *sc_gpu_error(const struct sc_gpu *g) { (void)g; return "mock"; }
 void sc_gpu_prefer(bool both, bool hints) { (void)both; (void)hints; }
@@ -823,12 +900,19 @@ static void run(const struct scenario *sc, double *in_worst, double *out_worst)
 	printf("[%s] submits %d (visible ticks %d), interpolated draws %d, worst step error in %.1f%% -> out %.1f%%\n",
 	       sc->name, g_submits, vis_ticks, g_interp_draws, iw * 100, ow * 100);
 	CHECK(g_submits == vis_ticks, "GPU work queued exactly once per visible tick (%d)", g_submits);
+	CHECK(g_overqueued == 0 && g_max_inflight <= g_set_ahead,
+	      "never more GPU jobs in flight than allowed (max %d of %lld, refused %d)", g_max_inflight, g_set_ahead,
+	      g_overqueued);
+	g_max_inflight = g_overqueued = 0;
 	CHECK(g_interp_bad_flow == 0, "every interpolation used the flow uploaded for its own frame pair (%d wrong)",
 	      g_interp_bad_flow);
 }
 
 int main(void)
 {
+	if (getenv("MH_GPU_AHEAD"))
+		g_set_ahead = atoi(getenv("MH_GPU_AHEAD")) >= 2 ? 2 : 1;
+	printf("GPU works %lld frame(s) ahead\n", g_set_ahead);
 	uint32_t r = 99;
 	for (int i = 0; i < 8192 * 2; i++) {
 		r = r * 1103515245u + 12345u;

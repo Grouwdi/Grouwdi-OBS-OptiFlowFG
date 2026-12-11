@@ -6,7 +6,8 @@
  * forward + backward optical flow on the GPU's optical-flow hardware.
  *
  * Usage per OBS tick (graphics thread):
- *   sc_gpu_collect()  - wait for / read the results submitted last tick
+ *   sc_gpu_collect()  - wait for / read the oldest submitted job's results (with depth 1
+ *                       that is last tick's, with depth 2 the one from two ticks ago)
  *   sc_gpu_commit()   - tell it whether that frame was new (becomes the reference)
  *   sc_gpu_submit()   - queue work for the frame rendered this tick
  *
@@ -28,6 +29,7 @@ extern "C" {
 #define SC_THUMB_W 128
 #define SC_THUMB_H 72
 #define SC_MAX_FLOW_TARGETS 16
+#define SC_GPU_MAX_DEPTH 2
 
 enum sc_gpu_quality { SC_GPU_FAST = 0, SC_GPU_MEDIUM = 1, SC_GPU_SLOW = 2 };
 
@@ -96,7 +98,8 @@ bool sc_gpu_checks_on(const struct sc_gpu *g);
  * flow_target: index of the registered flow texture pair to fill on the GPU, or -1. */
 bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target);
 
-/* Wait for the last submit and expose its results (valid until the next submit). */
+/* Wait for the oldest submitted job and expose its results (valid until that job is
+ * submitted again: the next submit with depth 1, the one after with depth 2). */
 bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r);
 
 /* After collect: was that frame new content? New frames become the next reference. */
@@ -104,6 +107,13 @@ void sc_gpu_commit(struct sc_gpu *g, bool was_new);
 
 /* Forget the reference frame (after a reset). */
 void sc_gpu_drop_reference(struct sc_gpu *g);
+
+/* How many jobs may be queued before collect: 1 (collect every next tick) or 2 (one tick
+ * more for the GPU; every frame is then compared with the frame before it). Only while
+ * nothing is in flight. Returns the depth in use: 1 if the driver lacks CUDA events. */
+int sc_gpu_set_depth(struct sc_gpu *g, int depth);
+int sc_gpu_depth(const struct sc_gpu *g);
+int sc_gpu_inflight(const struct sc_gpu *g);
 
 /* For the next sc_gpu_create: both directions from one call (needs a driver with optical
  * flow API 5.0; otherwise two calls are used) and temporal hints with it. Default: both on. */

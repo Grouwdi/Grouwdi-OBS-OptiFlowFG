@@ -112,6 +112,21 @@ static const struct {
 
 typedef NV_OF_STATUS(NVOFAPI *PFN_NvOFAPICreateInstanceCuda)(uint32_t apiVer, NV_OF_CUDA_API_FUNCTION_LIST *list);
 
+struct sc_gpu_job {
+	/* pinned host memory for this job's results */
+	uint8_t *h_thumb, *h_fwd, *h_bwd, *h_gray[2], *h_cost;
+	uint8_t *h_ared[2];
+	uint32_t *h_count;
+	CUevent ev; /* recorded after the job's work (NULL: wait for the whole stream) */
+
+	bool submitted, sub_flow, sub_gray;
+	int sub_cur, sub_ref;
+	bool sub_gray_host; /* this frame's gray was copied to the CPU */
+	bool sub_full_flow; /* full flow was copied to the CPU */
+	bool sub_reduced;   /* averaged flow was copied to the CPU */
+	bool sub_counted;   /* changed-pixel count was made on the GPU */
+};
+
 struct sc_gpu {
 	HMODULE cuda_dll, nvof_dll;
 	struct cuda_fns cu;
@@ -137,12 +152,16 @@ struct sc_gpu {
 	bool want_cost, cost;
 	NvOFGPUBufferHandle cost_fwd, cost_bwd;
 	uint32_t cost_stride;
-	uint8_t *h_cost;
 	NV_OF_CUDA_BUFFER_STRIDE_INFO out_stride;
 
 	tcuStreamQuery *cuStreamQuery; /* optional */
+	/* optional: per-job events, so collect waits only for its own job (needed for depth 2) */
+	tcuEventCreate *cuEventCreate;
+	tcuEventDestroy_v2 *cuEventDestroy;
+	tcuEventSynchronize *cuEventSynchronize;
+	tcuEventQuery *cuEventQuery;
+	tcuEventRecord *cuEventRecord;
 	bool flush;                    /* hand each frame's work to the GPU right after queueing it */
-	bool sub_ready;                /* the last submit's work had finished when collect was called */
 
 	uint32_t fw, fh, ow, oh;
 	uint32_t grid;       /* flow vector grid in pixels (1, 2 or 4) as used */
@@ -150,16 +169,17 @@ struct sc_gpu {
 	int cur; /* input slot written by the next submit */
 	int ref; /* input slot holding the reference frame, -1 if none */
 
-	/* pinned host memory for results */
-	uint8_t *h_thumb, *h_fwd, *h_bwd, *h_gray[2];
-
-	/* what the last submit queued */
-	bool submitted, sub_flow, sub_gray;
-	int sub_cur, sub_ref;
-	bool sub_gray_host;  /* this frame's gray was copied to the CPU */
-	bool sub_full_flow;  /* full flow was copied to the CPU */
-	bool sub_reduced;    /* averaged flow was copied to the CPU */
-	bool sub_counted;    /* changed-pixel count was made on the GPU */
+	/* Jobs: what each submit queued and where its results land on the CPU. With depth 1
+	 * collect follows every submit (as before); with depth 2 a second job is queued
+	 * before the first is collected, so OBS rarely waits for the GPU. */
+	struct sc_gpu_job job[SC_GPU_MAX_DEPTH];
+	int depth;      /* jobs that may be in flight: 1 or 2 */
+	int wj;         /* job written by the next submit */
+	int rj;         /* oldest job not collected yet */
+	int inflight;   /* submitted, not collected */
+	int last_cur;   /* depth 2: input slot of the last submitted frame (-1 if none) */
+	int sub_cur;    /* the last collected job's input slot and whether it had flow (for commit) */
+	bool sub_flow;
 
 	/* motion checks on the GPU (sc_gpu_enable_checks) */
 	struct cuda_kfns ck;
@@ -173,8 +193,6 @@ struct sc_gpu {
 	CUdeviceptr d_count;
 	int dg;                      /* d_gray slot written by the next submit */
 	bool dg_prev;                /* the other slot holds the previous submit's gray */
-	uint8_t *h_ared[2];
-	uint32_t *h_count;
 
 	char err[256];
 };
@@ -254,6 +272,11 @@ static bool load_libs(struct sc_gpu *g)
 	}
 
 	g->cuStreamQuery = (tcuStreamQuery *)(void *)GetProcAddress(g->cuda_dll, "cuStreamQuery");
+	g->cuEventCreate = (tcuEventCreate *)(void *)GetProcAddress(g->cuda_dll, "cuEventCreate");
+	g->cuEventDestroy = (tcuEventDestroy_v2 *)(void *)GetProcAddress(g->cuda_dll, "cuEventDestroy_v2");
+	g->cuEventSynchronize = (tcuEventSynchronize *)(void *)GetProcAddress(g->cuda_dll, "cuEventSynchronize");
+	g->cuEventQuery = (tcuEventQuery *)(void *)GetProcAddress(g->cuda_dll, "cuEventQuery");
+	g->cuEventRecord = (tcuEventRecord *)(void *)GetProcAddress(g->cuda_dll, "cuEventRecord");
 	g->flush = true;
 
 	g->nvof_dll = LoadLibraryW(L"nvofapi64.dll");
@@ -459,24 +482,31 @@ static bool alloc_host(struct sc_gpu *g)
 {
 	size_t flow = (size_t)g->ow * 4 * g->oh, gray = (size_t)g->fw * g->fh;
 	void *p;
-	if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, SC_THUMB_W * SC_THUMB_H, 0), "host alloc"))
-		return false;
-	g->h_thumb = p;
-	if (g->cost) {
-		if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, (size_t)g->ow * g->oh, 0), "host alloc"))
+	for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+		struct sc_gpu_job *jb = &g->job[j];
+		if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, SC_THUMB_W * SC_THUMB_H, 0), "host alloc"))
 			return false;
-		g->h_cost = p;
-	}
-	if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, flow, 0), "host alloc"))
-		return false;
-	g->h_fwd = p;
-	if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, flow, 0), "host alloc"))
-		return false;
-	g->h_bwd = p;
-	for (int i = 0; i < 2; i++) {
-		if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, gray, 0), "host alloc"))
+		jb->h_thumb = p;
+		if (g->cost) {
+			if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, (size_t)g->ow * g->oh, 0), "host alloc"))
+				return false;
+			jb->h_cost = p;
+		}
+		if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, flow, 0), "host alloc"))
 			return false;
-		g->h_gray[i] = p;
+		jb->h_fwd = p;
+		if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, flow, 0), "host alloc"))
+			return false;
+		jb->h_bwd = p;
+		for (int i = 0; i < 2; i++) {
+			if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, gray, 0), "host alloc"))
+				return false;
+			jb->h_gray[i] = p;
+		}
+		/* events are optional: without them depth stays 1 and collect waits for the stream */
+		if (g->cuEventCreate && g->cuEventDestroy && g->cuEventSynchronize && g->cuEventRecord &&
+		    g->cuEventCreate(&jb->ev, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS)
+			jb->ev = NULL;
 	}
 	return true;
 }
@@ -507,6 +537,8 @@ struct sc_gpu *sc_gpu_create(void *d3d11_device, void *gray_tex, void *thumb_tex
 	g->fh = flow_h;
 	g->grid = (grid == 1 || grid == 2) ? grid : 4;
 	g->ref = -1;
+	g->depth = 1;
+	g->last_cur = -1;
 
 	if (!load_libs(g)) {
 		/* nvcuda.dll / nvofapi64.dll missing or too old on an NVIDIA GPU: driver problem */
@@ -592,24 +624,28 @@ static void free_checks(struct sc_gpu *g)
 			g->ck.cuMemFree(g->d_gray[i]);
 		if (g->d_ared[i])
 			g->ck.cuMemFree(g->d_ared[i]);
-		if (g->h_ared[i])
-			g->cu.cuMemFreeHost(g->h_ared[i]);
 		g->d_gray[i] = g->d_ared[i] = 0;
-		g->h_ared[i] = NULL;
+		for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+			if (g->job[j].h_ared[i])
+				g->cu.cuMemFreeHost(g->job[j].h_ared[i]);
+			g->job[j].h_ared[i] = NULL;
+		}
 	}
 	if (g->d_count)
 		g->ck.cuMemFree(g->d_count);
-	if (g->h_count)
-		g->cu.cuMemFreeHost(g->h_count);
+	for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+		if (g->job[j].h_count)
+			g->cu.cuMemFreeHost(g->job[j].h_count);
+		g->job[j].h_count = NULL;
+	}
 	if (g->mod)
 		g->ck.cuModuleUnload(g->mod);
 	g->d_count = 0;
-	g->h_count = NULL;
 	g->mod = NULL;
 	g->f_reduce = g->f_changed = NULL;
 }
 
-static bool launch_changed(struct sc_gpu *g, CUdeviceptr a, CUdeviceptr b)
+static bool launch_changed(struct sc_gpu *g, struct sc_gpu_job *jb, CUdeviceptr a, CUdeviceptr b)
 {
 	unsigned long long pitch = g->fw;
 	unsigned w = g->fw, h = g->fh;
@@ -622,12 +658,12 @@ static bool launch_changed(struct sc_gpu *g, CUdeviceptr a, CUdeviceptr b)
 		     g->ck.cuLaunchKernel(g->f_changed, (segs + 31) / 32, (h + 7) / 8, 1, 32, 8, 1, 0, g->stream, args,
 					  NULL),
 		     "change count kernel") &&
-	       cu_ok(g, g->ck.cuMemcpyDtoHAsync(g->h_count, g->d_count, 4, g->stream), "copy change count");
+	       cu_ok(g, g->ck.cuMemcpyDtoHAsync(jb->h_count, g->d_count, 4, g->stream), "copy change count");
 }
 
 /* src: ow x oh raw flow with the given pitch, averaged k x k into d_ared[i] (owa x oha) */
-static bool launch_reduce(struct sc_gpu *g, CUdeviceptr src, unsigned long long pitch, unsigned ow, unsigned oh,
-			  unsigned k, int i)
+static bool launch_reduce(struct sc_gpu *g, struct sc_gpu_job *jb, CUdeviceptr src, unsigned long long pitch,
+			  unsigned ow, unsigned oh, unsigned k, int i)
 {
 	unsigned owa = g->owa, oha = g->oha;
 	CUdeviceptr dst = g->d_ared[i];
@@ -636,7 +672,7 @@ static bool launch_reduce(struct sc_gpu *g, CUdeviceptr src, unsigned long long 
 		     g->ck.cuLaunchKernel(g->f_reduce, (owa + 15) / 16, (oha + 15) / 16, 1, 16, 16, 1, 0, g->stream,
 					  args, NULL),
 		     "flow average kernel") &&
-	       cu_ok(g, g->ck.cuMemcpyDtoHAsync(g->h_ared[i], dst, (size_t)owa * oha * 4, g->stream),
+	       cu_ok(g, g->ck.cuMemcpyDtoHAsync(jb->h_ared[i], dst, (size_t)owa * oha * 4, g->stream),
 		     "copy averaged flow");
 }
 
@@ -669,47 +705,54 @@ bool sc_gpu_enable_checks(struct sc_gpu *g, uint32_t k, uint32_t owa, uint32_t o
 	    !cu_ok(g, g->ck.cuModuleGetFunction(&g->f_changed, g->mod, "sc_gray_changed"), "find kernel") ||
 	    !cu_ok(g, g->ck.cuMemAlloc(&g->d_gray[0], gray), "alloc") ||
 	    !cu_ok(g, g->ck.cuMemAlloc(&g->d_gray[1], gray), "alloc") ||
-	    !cu_ok(g, g->ck.cuMemAlloc(&g->d_count, 4), "alloc") ||
-	    !cu_ok(g, g->cu.cuMemHostAlloc(&p, 4, 0), "host alloc"))
+	    !cu_ok(g, g->ck.cuMemAlloc(&g->d_count, 4), "alloc"))
 		goto done;
-	g->h_count = p;
+	for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+		if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, 4, 0), "host alloc"))
+			goto done;
+		g->job[j].h_count = p;
+	}
 	if (g->ak > 1) {
 		for (int i = 0; i < 2; i++) {
-			if (!cu_ok(g, g->ck.cuMemAlloc(&g->d_ared[i], ared), "alloc") ||
-			    !cu_ok(g, g->cu.cuMemHostAlloc(&p, ared, 0), "host alloc"))
+			if (!cu_ok(g, g->ck.cuMemAlloc(&g->d_ared[i], ared), "alloc"))
 				goto done;
-			g->h_ared[i] = p;
+			for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+				if (!cu_ok(g, g->cu.cuMemHostAlloc(&p, ared, 0), "host alloc"))
+					goto done;
+				g->job[j].h_ared[i] = p;
+			}
 		}
 	}
+	struct sc_gpu_job *tj = &g->job[0]; /* the self-test's results land in job 0 */
 
 	/* self-test on this GPU: two gray images that differ everywhere must count every
 	 * pixel, and averaging flow that is 257 everywhere must give 257. If not, stay on the CPU. */
-	*g->h_count = 0;
+	*tj->h_count = 0;
 	if (g->ak > 1)
-		memset(g->h_ared[0], 0x55, ared);
+		memset(tj->h_ared[0], 0x55, ared);
 	if (!cu_ok(g, g->ck.cuMemsetD8Async(g->d_gray[0], 10, gray, g->stream), "self-test") ||
 	    !cu_ok(g, g->ck.cuMemsetD8Async(g->d_gray[1], 10 + (unsigned char)(min_delta > 0 ? min_delta : 1), gray,
 					     g->stream),
 		   "self-test") ||
-	    !launch_changed(g, g->d_gray[1], g->d_gray[0]))
+	    !launch_changed(g, tj, g->d_gray[1], g->d_gray[0]))
 		goto done;
 	if (g->ak > 1) {
 		/* stand-in flow: every byte 0x01, so every int16 is 257; the output starts at 0 */
 		if (!cu_ok(g, g->ck.cuMemsetD8Async(g->d_ared[1], 1, ared, g->stream), "self-test") ||
 		    !cu_ok(g, g->ck.cuMemsetD8Async(g->d_ared[0], 0, ared, g->stream), "self-test"))
 			goto done;
-		if (!launch_reduce(g, g->d_ared[1], (unsigned long long)owa * 4, owa, oha, 1, 0))
+		if (!launch_reduce(g, tj, g->d_ared[1], (unsigned long long)owa * 4, owa, oha, 1, 0))
 			goto done;
 	}
 	if (!cu_ok(g, g->cu.cuStreamSynchronize(g->stream), "self-test"))
 		goto done;
-	if (*g->h_count != (uint32_t)gray) {
-		set_err(g, "GPU check self-test counted %u of %u pixels", *g->h_count, (unsigned)gray);
+	if (*tj->h_count != (uint32_t)gray) {
+		set_err(g, "GPU check self-test counted %u of %u pixels", *tj->h_count, (unsigned)gray);
 		goto done;
 	}
 	if (g->ak > 1) {
 		for (size_t i = 0; i < ared; i++)
-			if (g->h_ared[0][i] != 1) {
+			if (tj->h_ared[0][i] != 1) {
 				set_err(g, "GPU check self-test: flow average wrong");
 				goto done;
 			}
@@ -756,17 +799,22 @@ void sc_gpu_destroy(struct sc_gpu *g)
 			if (g->res[i])
 				g->cu.cuGraphicsUnregisterResource(g->res[i]);
 		unregister_flow_targets(g);
-		if (g->h_thumb)
-			g->cu.cuMemFreeHost(g->h_thumb);
-		if (g->h_cost)
-			g->cu.cuMemFreeHost(g->h_cost);
-		if (g->h_fwd)
-			g->cu.cuMemFreeHost(g->h_fwd);
-		if (g->h_bwd)
-			g->cu.cuMemFreeHost(g->h_bwd);
-		for (int i = 0; i < 2; i++)
-			if (g->h_gray[i])
-				g->cu.cuMemFreeHost(g->h_gray[i]);
+		for (int j = 0; j < SC_GPU_MAX_DEPTH; j++) {
+			struct sc_gpu_job *jb = &g->job[j];
+			if (jb->h_thumb)
+				g->cu.cuMemFreeHost(jb->h_thumb);
+			if (jb->h_cost)
+				g->cu.cuMemFreeHost(jb->h_cost);
+			if (jb->h_fwd)
+				g->cu.cuMemFreeHost(jb->h_fwd);
+			if (jb->h_bwd)
+				g->cu.cuMemFreeHost(jb->h_bwd);
+			for (int i = 0; i < 2; i++)
+				if (jb->h_gray[i])
+					g->cu.cuMemFreeHost(jb->h_gray[i]);
+			if (jb->ev)
+				g->cuEventDestroy(jb->ev);
+		}
 		if (g->stream)
 			g->cu.cuStreamDestroy(g->stream);
 		CUcontext dummy;
@@ -827,7 +875,19 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 	CUarray gray_arr = NULL, thumb_arr = NULL;
 	bool ok = false, mapped = false;
 
-	g->submitted = false;
+	if (g->inflight >= g->depth) {
+		set_err(g, "internal: %d jobs already queued", g->inflight);
+		return false;
+	}
+	struct sc_gpu_job *jb = &g->job[g->wj];
+	jb->submitted = false;
+	/* depth 2: the previous frame isn't collected yet, so whether it was new isn't known.
+	 * Compare with it anyway: a repeat differs from the last new frame in fewer than a
+	 * handful of pixels, so the flow comes out the same. Write the other input slot. */
+	if (g->depth > 1) {
+		g->ref = g->last_cur;
+		g->cur = g->last_cur >= 0 ? 1 - g->last_cur : 0;
+	}
 	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
 		return false;
 
@@ -854,7 +914,7 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 	c.srcMemoryType = CU_MEMORYTYPE_ARRAY;
 	c.srcArray = thumb_arr;
 	c.dstMemoryType = CU_MEMORYTYPE_HOST;
-	c.dstHost = g->h_thumb;
+	c.dstHost = jb->h_thumb;
 	c.dstPitch = SC_THUMB_W;
 	c.WidthInBytes = SC_THUMB_W;
 	c.Height = SC_THUMB_H;
@@ -865,9 +925,9 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 		goto done;
 	mapped = false;
 
-	g->sub_flow = g->ref >= 0;
-	g->sub_gray = want_gray && g->sub_flow;
-	g->sub_counted = g->sub_reduced = g->sub_full_flow = false;
+	jb->sub_flow = g->ref >= 0;
+	jb->sub_gray = want_gray && jb->sub_flow;
+	jb->sub_counted = jb->sub_reduced = jb->sub_full_flow = false;
 
 	/* repeat detection: count the pixels that changed since the last frame. On the GPU
 	 * when the checks are on (only a 4-byte count comes back), else on the CPU. */
@@ -883,31 +943,31 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 		if (!copy2d(g, &c, "copy gray on the GPU"))
 			goto done;
 		if (g->dg_prev) {
-			if (!launch_changed(g, g->d_gray[g->dg], g->d_gray[1 - g->dg]))
+			if (!launch_changed(g, jb, g->d_gray[g->dg], g->d_gray[1 - g->dg]))
 				goto done;
-			g->sub_counted = true;
+			jb->sub_counted = true;
 		}
 		g->dg = 1 - g->dg;
 		g->dg_prev = true;
 	}
 	/* calibration compares gray images on the CPU, so it still needs them */
-	g->sub_gray_host = !g->checks || g->sub_gray;
-	if (g->sub_gray_host) {
+	jb->sub_gray_host = !g->checks || jb->sub_gray;
+	if (jb->sub_gray_host) {
 		memset(&c, 0, sizeof(c));
 		c.srcMemoryType = CU_MEMORYTYPE_ARRAY;
 		c.srcArray = g->of.nvOFGPUBufferGetCUarray(g->in[g->cur]);
 		c.dstMemoryType = CU_MEMORYTYPE_HOST;
-		c.dstHost = g->h_gray[1];
+		c.dstHost = jb->h_gray[1];
 		c.dstPitch = g->fw;
 		c.WidthInBytes = g->fw;
 		c.Height = g->fh;
 		if (!copy2d(g, &c, "copy gray to host"))
 			goto done;
 	}
-	g->sub_cur = g->cur;
-	g->sub_ref = g->ref;
+	jb->sub_cur = g->cur;
+	jb->sub_ref = g->ref;
 
-	if (g->sub_flow) {
+	if (jb->sub_flow) {
 		NV_OF_EXECUTE_INPUT_PARAMS in;
 		NV_OF_EXECUTE_OUTPUT_PARAMS out;
 		memset(&in, 0, sizeof(in));
@@ -923,7 +983,7 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 			/* one call, both directions. Consecutive calls now follow the video, so the
 			 * engine may start from the previous pair's motion, unless that pair was a
 			 * repeated frame (no motion: a misleading hint) or there was none. */
-			in.disableTemporalHints = g->hints && g->last_new ? NV_OF_FALSE : NV_OF_TRUE;
+			in.disableTemporalHints = g->hints && g->last_new && g->depth == 1 ? NV_OF_FALSE : NV_OF_TRUE;
 			out.bwdOutputBuffer = g->out_bwd;
 			out.bwdOutputCostBuffer = g->cost ? g->cost_bwd : NULL;
 			if (!of_ok(g, g->of.nvOFExecute(g->hof, &in, &out), "execute (both directions)"))
@@ -967,13 +1027,13 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 				goto done;
 		}
 
-		if (g->cost && g->h_cost) {
+		if (g->cost && jb->h_cost) {
 			memset(&c, 0, sizeof(c));
 			c.srcMemoryType = CU_MEMORYTYPE_DEVICE;
 			c.srcDevice = g->of.nvOFGPUBufferGetCUdeviceptr(g->cost_fwd);
 			c.srcPitch = g->cost_stride;
 			c.dstMemoryType = CU_MEMORYTYPE_HOST;
-			c.dstHost = g->h_cost;
+			c.dstHost = jb->h_cost;
 			c.dstPitch = g->ow;
 			c.WidthInBytes = g->ow;
 			c.Height = g->oh;
@@ -984,17 +1044,17 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 		NvOFGPUBufferHandle outs[2] = {g->out_fwd, g->out_bwd};
 		/* the motion checks only need the flow averaged to their grid: do that on the GPU
 		 * and bring back just the small result */
-		g->sub_reduced = g->checks && g->ak > 1;
-		if (g->sub_reduced)
+		jb->sub_reduced = g->checks && g->ak > 1;
+		if (jb->sub_reduced)
 			for (int i = 0; i < 2; i++)
-				if (!launch_reduce(g, g->of.nvOFGPUBufferGetCUdeviceptr(outs[i]), pitch, g->ow, g->oh,
-						   g->ak, i))
+				if (!launch_reduce(g, jb, g->of.nvOFGPUBufferGetCUdeviceptr(outs[i]), pitch, g->ow,
+						   g->oh, g->ak, i))
 					goto done;
 		/* the full flow comes to the CPU only if it is used there: the analysis needs it
 		 * as is (no averaging), or the filter uploads it (no GPU sharing) */
-		g->sub_full_flow = !g->sub_reduced || flow_target < 0;
-		uint8_t *dsts[2] = {g->h_fwd, g->h_bwd};
-		for (int i = 0; i < 2 && g->sub_full_flow; i++) {
+		jb->sub_full_flow = !jb->sub_reduced || flow_target < 0;
+		uint8_t *dsts[2] = {jb->h_fwd, jb->h_bwd};
+		for (int i = 0; i < 2 && jb->sub_full_flow; i++) {
 			memset(&c, 0, sizeof(c));
 			c.srcMemoryType = CU_MEMORYTYPE_DEVICE;
 			c.srcDevice = g->of.nvOFGPUBufferGetCUdeviceptr(outs[i]);
@@ -1007,12 +1067,12 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 			if (!copy2d(g, &c, "copy flow"))
 				goto done;
 		}
-		if (g->sub_gray) { /* calibration also needs the reference frame's gray */
+		if (jb->sub_gray) { /* calibration also needs the reference frame's gray */
 			memset(&c, 0, sizeof(c));
 			c.srcMemoryType = CU_MEMORYTYPE_ARRAY;
 			c.srcArray = g->of.nvOFGPUBufferGetCUarray(g->in[g->ref]);
 			c.dstMemoryType = CU_MEMORYTYPE_HOST;
-			c.dstHost = g->h_gray[0];
+			c.dstHost = jb->h_gray[0];
 			c.dstPitch = g->fw;
 			c.WidthInBytes = g->fw;
 			c.Height = g->fh;
@@ -1023,9 +1083,14 @@ bool sc_gpu_submit(struct sc_gpu *g, bool want_gray, int flow_target)
 	/* On Windows the CUDA driver collects queued work in a batch and may hold it back until
 	 * the next call that waits for it. A stream query hands the batch to the GPU now, so the
 	 * work runs while OBS finishes this frame instead of when the next frame asks for it. */
+	if (jb->ev && !cu_ok(g, g->cuEventRecord(jb->ev, g->stream), "record event"))
+		goto done;
 	if (g->flush && g->cuStreamQuery)
 		g->cuStreamQuery(g->stream);
-	g->submitted = true;
+	jb->submitted = true;
+	g->last_cur = g->cur;
+	g->wj = (g->wj + 1) % SC_GPU_MAX_DEPTH;
+	g->inflight++;
 	ok = true;
 done:
 	if (mapped)
@@ -1039,44 +1104,60 @@ bool sc_gpu_collect(struct sc_gpu *g, struct sc_gpu_result *r)
 	CUcontext dummy;
 	LARGE_INTEGER f, t0, t1;
 	memset(r, 0, sizeof(*r));
-	if (!g->submitted)
+	if (g->inflight <= 0)
 		return false;
+	struct sc_gpu_job *jb = &g->job[g->rj];
+	g->rj = (g->rj + 1) % SC_GPU_MAX_DEPTH;
+	g->inflight--;
+	if (!jb->submitted)
+		return false;
+	jb->submitted = false;
 	QueryPerformanceFrequency(&f);
 	QueryPerformanceCounter(&t0);
 	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
 		return false;
-	g->sub_ready = g->cuStreamQuery && g->cuStreamQuery(g->stream) == CUDA_SUCCESS;
-	bool ok = cu_ok(g, g->cu.cuStreamSynchronize(g->stream), "synchronize");
+	bool was_ready, ok;
+	if (jb->ev) {
+		/* wait only for this job; a newer one may still be running */
+		was_ready = g->cuEventQuery && g->cuEventQuery(jb->ev) == CUDA_SUCCESS;
+		ok = cu_ok(g, g->cuEventSynchronize(jb->ev), "synchronize");
+	} else {
+		was_ready = g->cuStreamQuery && g->cuStreamQuery(g->stream) == CUDA_SUCCESS;
+		ok = cu_ok(g, g->cu.cuStreamSynchronize(g->stream), "synchronize");
+	}
 	g->cu.cuCtxPopCurrent(&dummy);
 	QueryPerformanceCounter(&t1);
-	g->submitted = false;
+	g->sub_cur = jb->sub_cur;
+	g->sub_flow = jb->sub_flow;
 	if (!ok)
 		return false;
 
 	r->wait_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
-	r->was_ready = g->sub_ready;
-	r->cost = g->sub_flow && g->cost ? g->h_cost : NULL;
-	r->thumb = g->h_thumb;
-	r->has_flow = g->sub_flow;
-	r->fwd = g->sub_flow && g->sub_full_flow ? g->h_fwd : NULL;
-	r->bwd = g->sub_flow && g->sub_full_flow ? g->h_bwd : NULL;
+	r->was_ready = was_ready;
+	r->cost = jb->sub_flow && g->cost ? jb->h_cost : NULL;
+	r->thumb = jb->h_thumb;
+	r->has_flow = jb->sub_flow;
+	r->fwd = jb->sub_flow && jb->sub_full_flow ? jb->h_fwd : NULL;
+	r->bwd = jb->sub_flow && jb->sub_full_flow ? jb->h_bwd : NULL;
 	r->flow_pitch = (size_t)g->ow * 4;
 	r->ow = g->ow;
 	r->oh = g->oh;
-	r->has_avg = g->sub_flow && g->sub_reduced;
-	r->avg_fwd = r->has_avg ? g->h_ared[0] : NULL;
-	r->avg_bwd = r->has_avg ? g->h_ared[1] : NULL;
-	r->has_changed = g->sub_counted;
-	r->changed = g->sub_counted ? *g->h_count : 0;
-	r->has_gray = g->sub_gray;
-	r->gray_prev = g->h_gray[0];
-	r->gray_cur = g->sub_gray_host ? g->h_gray[1] : NULL;
+	r->has_avg = jb->sub_flow && jb->sub_reduced;
+	r->avg_fwd = r->has_avg ? jb->h_ared[0] : NULL;
+	r->avg_bwd = r->has_avg ? jb->h_ared[1] : NULL;
+	r->has_changed = jb->sub_counted;
+	r->changed = jb->sub_counted ? *jb->h_count : 0;
+	r->has_gray = jb->sub_gray;
+	r->gray_prev = jb->h_gray[0];
+	r->gray_cur = jb->sub_gray_host ? jb->h_gray[1] : NULL;
 	return true;
 }
 
 void sc_gpu_commit(struct sc_gpu *g, bool was_new)
 {
 	g->last_new = was_new && g->sub_flow;
+	if (g->depth > 1)
+		return; /* depth 2: every frame is compared with the one before it (see submit) */
 	if (was_new) {
 		/* the frame just collected becomes the reference; write the other slot next */
 		g->ref = g->sub_cur;
@@ -1092,6 +1173,31 @@ void sc_gpu_drop_reference(struct sc_gpu *g)
 	g->last_new = false;
 	g->ref = -1;
 	g->cur = 0;
+	g->last_cur = -1;
+}
+
+int sc_gpu_set_depth(struct sc_gpu *g, int depth)
+{
+	if (!g || g->inflight)
+		return g ? g->depth : 1;
+	bool events = true;
+	for (int j = 0; j < SC_GPU_MAX_DEPTH; j++)
+		if (!g->job[j].ev)
+			events = false;
+	g->depth = depth >= 2 && events ? 2 : 1;
+	g->wj = g->rj = 0;
+	sc_gpu_drop_reference(g);
+	return g->depth;
+}
+
+int sc_gpu_depth(const struct sc_gpu *g)
+{
+	return g ? g->depth : 1;
+}
+
+int sc_gpu_inflight(const struct sc_gpu *g)
+{
+	return g ? g->inflight : 0;
 }
 
 void sc_gpu_prefer(bool both, bool hints)

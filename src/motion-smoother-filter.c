@@ -56,6 +56,7 @@
 #define S_TRACE "record_trace"
 #define S_RECALIB "recalibrate"
 #define S_SAMPLES "save_samples"
+#define S_GPU_AHEAD "gpu_frames_ahead"
 /* Dev tool (builds with FG_DEV_TOOLS only): one press saves SAMPLE_SETS sets, one per
  * SAMPLE_WINDOW_NS, each the generated frame with the most motion in its window. */
 #define SAMPLE_SETS 10
@@ -174,9 +175,12 @@ struct msm {
 	struct slot slots[NSLOTS];
 
 	int64_t tick, last_render_tick;
-	bool pending;
-	int pending_slot;
-	int64_t pending_tick;
+	/* GPU jobs submitted and not collected yet, oldest first (up to the GPU depth) */
+	int pq_n;
+	int pq_slot[SC_GPU_MAX_DEPTH];
+	int64_t pq_tick[SC_GPU_MAX_DEPTH];
+	int depth_setting; /* frames the GPU may work ahead: 1 or 2 */
+	int depth;         /* as in use (2 needs CUDA events from the driver) */
 	uint8_t *prev_gray; /* fw x fh */
 	bool have_prev_gray;
 	bool have_output;
@@ -246,13 +250,20 @@ static void set_status(struct msm *s, const char *fmt, ...)
 
 /* ---------------- resources (graphics thread) ---------------- */
 
-static void free_gpu(struct msm *s)
+/* collect and drop every queued GPU job (resets and teardown) */
+static void drain_pending(struct msm *s)
 {
-	if (s->pending && s->gpu) {
+	while (s->pq_n > 0 && s->gpu) {
 		struct sc_gpu_result r;
 		sc_gpu_collect(s->gpu, &r);
+		s->pq_n--;
 	}
-	s->pending = false;
+	s->pq_n = 0;
+}
+
+static void free_gpu(struct msm *s)
+{
+	drain_pending(s);
 	sc_gpu_destroy(s->gpu);
 	s->gpu = NULL;
 	gs_texture_destroy(s->gray);
@@ -294,11 +305,7 @@ static void free_gpu(struct msm *s)
 
 static void reset_pipeline(struct msm *s)
 {
-	if (s->pending && s->gpu) {
-		struct sc_gpu_result r;
-		sc_gpu_collect(s->gpu, &r);
-	}
-	s->pending = false;
+	drain_pending(s);
 	if (s->gpu)
 		sc_gpu_drop_reference(s->gpu);
 	for (int i = 0; i < NSLOTS; i++) {
@@ -311,7 +318,7 @@ static void reset_pipeline(struct msm *s)
 	s->have_pushed = false;
 	memset(&s->cut, 0, sizeof(s->cut));
 	s->rel_n = s->rel_pos = 0;
-	sct_init(&s->eng, s->delay_frames - 1);
+	sct_init(&s->eng, s->delay_frames - (s->depth > 1 ? s->depth : 1));
 	s->eng.fill_only = s->fill_only;
 	s->eng.fill_repeats = s->fill_repeats;
 }
@@ -492,6 +499,13 @@ static bool init_gpu(struct msm *s)
 
 	memset(&s->calib, 0, sizeof(s->calib));
 	s->calib.sign = load_saved_sign();
+	s->depth = sc_gpu_set_depth(s->gpu, s->depth_setting);
+	if (s->depth < s->depth_setting)
+		obs_log(LOG_WARNING, "[%s] This NVIDIA driver can't queue GPU work 2 frames ahead; using 1.",
+			obs_source_get_name(s->context));
+	s->fill_repeats = s->fill_setting < s->delay_frames - s->depth ? s->fill_setting : s->delay_frames - s->depth;
+	if (s->fill_repeats < 1)
+		s->fill_repeats = 1;
 	reset_pipeline(s);
 	s->stats_start = os_gettime_ns();
 	s->n_ticks = s->n_new = s->n_repeat = s->n_interp = s->n_pass = 0;
@@ -510,9 +524,9 @@ static bool init_gpu(struct msm *s)
 
 	obs_log(LOG_INFO,
 		"[%s] GPU optical flow ready: source %ux%u, flow %ux%u, motion detail %ux%u, delay %d frames, fill up "
-		"to %d repeats",
+		"to %d repeats, GPU works %d frame%s ahead",
 		obs_source_get_name(s->context), s->cx, s->cy, fw, fh, s->grid, s->grid, s->delay_frames,
-		s->fill_repeats);
+		s->fill_repeats, s->depth, s->depth > 1 ? "s" : "");
 	obs_log(LOG_INFO,
 		"[%s] Flow path: %s. Motion checks: %s. Vector cleanup %s, motion fallback %s, occlusion blend %s.",
 		obs_source_get_name(s->context),
@@ -544,13 +558,14 @@ static bool init_gpu(struct msm *s)
 	}
 	if (s->fill_repeats < s->fill_setting) {
 		obs_log(LOG_WARNING,
-			"[%s] 'Fill up to' is set to %d repeats, but delay %d frames only allows %d. Raise the video "
-			"delay to %d to fill %d.",
-			obs_source_get_name(s->context), s->fill_setting, s->delay_frames, s->fill_repeats,
-			s->fill_setting + 1, s->fill_setting);
+			"[%s] 'Fill up to' is set to %d repeats, but delay %d frames only allows %d (GPU works %d frame%s "
+			"ahead). Raise the video delay to %d to fill %d.",
+			obs_source_get_name(s->context), s->fill_setting, s->delay_frames, s->fill_repeats, s->depth,
+			s->depth > 1 ? "s" : "", s->fill_setting + s->depth, s->fill_setting);
 		if (!warned)
 			set_status(s, "Running, but the video delay is too low for the 'Fill up to' setting: raise the "
-				      "delay (repeats + 1) or lower the setting. Filling fewer repeats until then.");
+				      "delay (repeats + 1, or + 2 when the GPU works 2 frames ahead) or lower the setting. "
+				      "Filling fewer repeats until then.");
 		warned = true;
 	}
 	if (!warned && s->calib.sign)
@@ -573,10 +588,18 @@ static int find_slot(struct msm *s, int64_t id)
 	return -1;
 }
 
+static bool slot_pending(const struct msm *s, int i)
+{
+	for (int q = 0; q < s->pq_n; q++)
+		if (s->pq_slot[q] == i)
+			return true;
+	return false;
+}
+
 static int alloc_slot(struct msm *s)
 {
 	for (int i = 0; i < NSLOTS; i++)
-		if (!s->slots[i].used && !(s->pending && s->pending_slot == i))
+		if (!s->slots[i].used && !slot_pending(s, i))
 			return i;
 	return -1;
 }
@@ -1189,9 +1212,15 @@ static void log_stats(struct msm *s, uint64_t now)
 static bool collect_pending(struct msm *s)
 {
 	struct sc_gpu_result r;
-	if (!s->pending)
+	if (s->pq_n <= 0)
 		return true;
-	s->pending = false;
+	const int pending_slot = s->pq_slot[0];
+	const int64_t pending_tick = s->pq_tick[0];
+	for (int q = 1; q < s->pq_n; q++) {
+		s->pq_slot[q - 1] = s->pq_slot[q];
+		s->pq_tick[q - 1] = s->pq_tick[q];
+	}
+	s->pq_n--;
 	if (!sc_gpu_collect(s->gpu, &r))
 		return false;
 
@@ -1221,7 +1250,7 @@ static bool collect_pending(struct msm *s)
 
 	double gx = 0, gy = 0;
 	bool conf = true, cut = false;
-	struct slot *sl = &s->slots[s->pending_slot];
+	struct slot *sl = &s->slots[pending_slot];
 	sl->has_flow = false;
 	sl->prep_pending = false;
 	sl->motion = 0.0f;
@@ -1337,18 +1366,18 @@ static bool collect_pending(struct msm *s)
 
 	if (is_new) {
 		sl->used = true;
-		sl->id = s->pending_tick;
+		sl->id = pending_tick;
 		s->n_new++;
 	} else {
 		s->n_repeat++;
 	}
 	sc_live_frame(s, is_new, os_gettime_ns());
 	sc_gpu_commit(s->gpu, is_new);
-	sct_push(&s->eng, s->pending_tick, is_new, gx, gy, conf, cut);
+	sct_push(&s->eng, pending_tick, is_new, gx, gy, conf, cut);
 	if (s->tracing && s->trace_n < TRACE_TICKS) {
 		struct trace_row *row = &s->trace[s->trace_n++];
 		memset(row, 0, sizeof(*row));
-		row->tick = s->pending_tick;
+		row->tick = pending_tick;
 		row->is_new = is_new;
 		row->conf = conf;
 		row->cut = cut;
@@ -1357,7 +1386,7 @@ static bool collect_pending(struct msm *s)
 		row->changed = s->last_changed;
 	}
 	s->have_pushed = true;
-	s->last_pushed = s->pending_tick;
+	s->last_pushed = pending_tick;
 	return true;
 }
 
@@ -1475,8 +1504,8 @@ static void msm_render(void *data, gs_effect_t *unused)
 			obs_source_get_name(s->context));
 	}
 
-	/* 1. results from last tick */
-	if (!collect_pending(s)) {
+	/* 1. results from last tick (two ticks ago when the GPU works 2 frames ahead) */
+	if (s->pq_n >= s->depth && !collect_pending(s)) {
 		set_status(s, "GPU error: %s", sc_gpu_error(s->gpu));
 		obs_log(LOG_ERROR, "[%s] %s", obs_source_get_name(s->context), sc_gpu_error(s->gpu));
 		free_gpu(s);
@@ -1511,9 +1540,9 @@ static void msm_render(void *data, gs_effect_t *unused)
 			obs_source_skip_video_filter(s->context);
 			return;
 		}
-		s->pending = true;
-		s->pending_slot = slot;
-		s->pending_tick = s->tick;
+		s->pq_slot[s->pq_n] = slot;
+		s->pq_tick[s->pq_n] = s->tick;
+		s->pq_n++;
 	}
 
 	/* 3. decide and 4. draw */
@@ -1633,8 +1662,13 @@ static void msm_update(void *data, obs_data_t *settings)
 		s->fill_setting = SCT_FILL_REPEATS_DEFAULT;
 	if (s->fill_setting > SCT_FILL_REPEATS_MAX)
 		s->fill_setting = SCT_FILL_REPEATS_MAX;
-	/* the engine sees delay - 1 ticks ahead, so it can bridge a gap of at most delay ticks */
-	s->fill_repeats = s->fill_setting < s->delay_frames - 1 ? s->fill_setting : s->delay_frames - 1;
+	s->depth_setting = obs_data_get_int(settings, S_GPU_AHEAD) >= 2 ? 2 : 1;
+	/* the engine sees delay - depth ticks ahead (results arrive depth ticks late), so it can
+	 * bridge a gap of at most that; init_gpu repeats this once the depth in use is known */
+	s->fill_repeats = s->fill_setting < s->delay_frames - s->depth_setting ? s->fill_setting
+										: s->delay_frames - s->depth_setting;
+	if (s->fill_repeats < 1)
+		s->fill_repeats = 1;
 	s->reinit = true;
 }
 
@@ -1705,6 +1739,7 @@ static void msm_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, S_FALLBACK, true);
 	obs_data_set_default_int(settings, S_GHOST, 3);
 	obs_data_set_default_int(settings, S_FILL_MAX, SCT_FILL_REPEATS_DEFAULT);
+	obs_data_set_default_int(settings, S_GPU_AHEAD, 1);
 }
 
 static bool msm_trace_clicked(obs_properties_t *props, obs_property_t *property, void *data)
@@ -1771,6 +1806,12 @@ static obs_properties_t *msm_properties(void *data)
 	obs_property_list_add_int(p, obs_module_text("MotionSmoother.FillMax.3"), 3);
 	obs_property_list_add_int(p, obs_module_text("MotionSmoother.FillMax.4"), 4);
 	obs_property_set_long_description(p, obs_module_text("MotionSmoother.FillMax.Tooltip"));
+
+	p = obs_properties_add_list(props, S_GPU_AHEAD, obs_module_text("MotionSmoother.GpuAhead"),
+				    OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(p, obs_module_text("MotionSmoother.GpuAhead.1"), 1);
+	obs_property_list_add_int(p, obs_module_text("MotionSmoother.GpuAhead.2"), 2);
+	obs_property_set_long_description(p, obs_module_text("MotionSmoother.GpuAhead.Tooltip"));
 
 	p = obs_properties_add_list(props, S_FLOW_W, obs_module_text("MotionSmoother.FlowWidth"), OBS_COMBO_TYPE_LIST,
 				    OBS_COMBO_FORMAT_INT);

@@ -10,6 +10,8 @@ Motion Smoother filter (mock NVIDIA GPU):
       -lm -lpthread -o mh && ./mh
   Add -DOVERLOAD_W=640 to test the overload guard, -DFG_DEV_TOOLS for the sample tool tests.
   Add -DFG_GPU_CHECKS=1 to test the (off by default) CUDA motion checks instead.
+  Run with MH_GPU_AHEAD=2 to repeat every scenario with the GPU working 2 frames ahead
+  (the delay is raised by one so the results should match the normal run).
   (Without -DFG_DEV_TOOLS the two sample-tool checks fail: that tool is compiled out.)
 Live frame counts behind the "Game PC FPS" source:
   gcc -O2 -I../src -I$L live_test.c ../src/sc-live.c -lpthread -lm -o lt && ./lt

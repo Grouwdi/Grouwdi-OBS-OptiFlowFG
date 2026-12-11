@@ -35,6 +35,7 @@
 #define S_COL_HIGH "bar_color_high"
 #define S_FONT "font"
 #define S_COLOR "color"
+#define S_FPS_COLOR "fps_color"
 #define S_OUTLINE "outline"
 #define S_BKOPACITY "bk_opacity"
 
@@ -57,7 +58,8 @@ struct look {
 	char *face;     /* never empty: falls back to Arial */
 	int size;       /* never 0: falls back to 96 */
 	int64_t flags;  /* OBS_FONT_BOLD etc. */
-	uint32_t color; /* 0xBBGGRR */
+	uint32_t color;     /* labels, 0xBBGGRR */
+	uint32_t fps_color; /* the FPS line, 0xBBGGRR */
 	bool outline;
 	int bk_opacity;
 };
@@ -140,6 +142,7 @@ static void look_read(struct look *l, obs_data_t *settings)
 	if (l->size < 8 || l->size > 1000)
 		l->size = 96;
 	l->color = (uint32_t)obs_data_get_int(settings, S_COLOR) & 0xFFFFFF;
+	l->fps_color = (uint32_t)obs_data_get_int(settings, S_FPS_COLOR) & 0xFFFFFF;
 	l->outline = obs_data_get_bool(settings, S_OUTLINE);
 	l->bk_opacity = (int)obs_data_get_int(settings, S_BKOPACITY);
 	if (l->bk_opacity < 0 || l->bk_opacity > 100)
@@ -157,7 +160,7 @@ static void look_copy(struct look *dst, const struct look *src)
 
 /* a child's settings: every value set explicitly (no shared or default-only objects); the
  * background is drawn by us behind everything, so the children's own is off */
-static obs_data_t *child_settings(const struct look *l, const char *text)
+static obs_data_t *child_settings(const struct look *l, uint32_t color, const char *text)
 {
 	obs_data_t *c = obs_data_create();
 	obs_data_t *font = obs_data_create();
@@ -166,7 +169,7 @@ static obs_data_t *child_settings(const struct look *l, const char *text)
 	obs_data_set_int(font, "flags", l->flags);
 	obs_data_set_obj(c, "font", font);
 	obs_data_release(font);
-	obs_data_set_int(c, "color", l->color);
+	obs_data_set_int(c, "color", color);
 	obs_data_set_int(c, "opacity", 100);
 	obs_data_set_bool(c, "outline", l->outline);
 	obs_data_set_int(c, "outline_size", 4);
@@ -197,7 +200,7 @@ static void set_child_text(struct gfps *s, int i, const struct look *l, const ch
 		return;
 	if (!force && s->shown[i] && strcmp(s->shown[i], txt) == 0)
 		return;
-	obs_data_t *c = child_settings(l, txt);
+	obs_data_t *c = child_settings(l, i == T_FPS ? l->fps_color : l->color, txt);
 	obs_source_update(s->text[i], c);
 	obs_data_release(c);
 	bfree(s->shown[i]);
@@ -234,7 +237,7 @@ static void *gfps_create(obs_data_t *settings, obs_source_t *source)
 			if (i == T_LABEL(k))
 				first = s->cur.bar_label[k];
 		if (id) {
-			obs_data_t *c = child_settings(&s->cur, first);
+			obs_data_t *c = child_settings(&s->cur, i == T_FPS ? s->cur.fps_color : s->cur.color, first);
 			s->text[i] = obs_source_create_private(id, names[i], c);
 			obs_data_release(c);
 		}
@@ -471,13 +474,14 @@ static void gfps_defaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, S_COL_MID, DEF_COL_MID);
 	obs_data_set_default_int(settings, S_COL_HIGH, DEF_COL_HIGH);
 	obs_data_t *font = obs_data_create();
-	obs_data_set_string(font, "face", "Arial");
+	obs_data_set_string(font, "face", "Segoe UI");
 	obs_data_set_string(font, "style", "Bold");
 	obs_data_set_int(font, "size", 96);
 	obs_data_set_int(font, "flags", OBS_FONT_BOLD);
 	obs_data_set_default_obj(settings, S_FONT, font);
 	obs_data_release(font);
 	obs_data_set_default_int(settings, S_COLOR, 0xFFFFFFFF);
+	obs_data_set_default_int(settings, S_FPS_COLOR, DEF_COL_LOW);
 	obs_data_set_default_bool(settings, S_OUTLINE, true);
 	obs_data_set_default_int(settings, S_BKOPACITY, 60);
 }
@@ -514,6 +518,7 @@ static obs_properties_t *gfps_properties(void *data)
 	obs_properties_add_color(p, S_COL_HIGH, obs_module_text("GameFps.BarHigh"));
 
 	obs_properties_add_font(p, S_FONT, obs_module_text("GameFps.Font"));
+	obs_properties_add_color(p, S_FPS_COLOR, obs_module_text("GameFps.FpsColor"));
 	obs_properties_add_color(p, S_COLOR, obs_module_text("GameFps.Color"));
 	obs_properties_add_bool(p, S_OUTLINE, obs_module_text("GameFps.Outline"));
 	obs_properties_add_int_slider(p, S_BKOPACITY, obs_module_text("GameFps.Background"), 0, 100, 1);
