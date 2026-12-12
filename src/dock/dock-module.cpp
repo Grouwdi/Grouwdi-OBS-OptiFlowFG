@@ -1,5 +1,5 @@
 /*
- * Grouwdi-OBS-OptiFlowFG Dock - adds the "OptiFlowFG" dock to OBS (Docks menu).
+ * Grouwdi-OBS-OptiFlowFG Dock - adds the "Grouwdi's OptiFlowFG" dock to OBS (Docks menu).
  *
  * The numbers come from the main Grouwdi-OBS-OptiFlowFG plugin, found at run time by name
  * (see optiflowfg-api.h), so this module never loads anything if the main plugin is missing;
@@ -58,6 +58,11 @@ static double obs_fps()
 	return obs_get_active_fps();
 }
 
+static bool streaming()
+{
+	return obs_frontend_streaming_active();
+}
+
 static void save_settings()
 {
 	config_t *cfg = obs_frontend_get_user_config();
@@ -97,6 +102,7 @@ bool obs_module_load(void)
 	src.status = status_get;
 	src.loadWatch = load_watch;
 	src.obsFps = obs_fps;
+	src.streaming = streaming;
 
 	auto *dock = new OptiFlowDock(src, main_window);
 	config_t *cfg = obs_frontend_get_user_config();
@@ -108,7 +114,7 @@ bool obs_module_load(void)
 	}
 	QObject::connect(dock, &OptiFlowDock::settingsChanged, []() { save_settings(); });
 
-	if (!obs_frontend_add_dock_by_id(DOCK_ID, "OptiFlowFG", dock)) {
+	if (!obs_frontend_add_dock_by_id(DOCK_ID, "Grouwdi's OptiFlowFG", dock)) {
 		obs_log(LOG_WARNING, "could not add the OptiFlowFG dock");
 		delete dock;
 		return true;

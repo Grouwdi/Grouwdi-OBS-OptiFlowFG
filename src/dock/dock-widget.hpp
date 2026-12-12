@@ -24,6 +24,7 @@ struct DockSource {
 	bool (*status)(struct optiflowfg_status *st, int gpu) = nullptr;
 	void (*loadWatch)(int on) = nullptr;
 	double (*obsFps)() = nullptr; /* OBS's own frames per second, 0 if unknown */
+	bool (*streaming)() = nullptr; /* the stream is live */
 };
 
 class OptiFlowDock : public QWidget {
@@ -71,6 +72,7 @@ private:
 	bool pluginFound_ = false;
 	struct optiflowfg_status st_ {};
 	double obsFps_ = 0.0;
+	bool streaming_ = false;
 	double shownLoad_[2] = {0.0, 0.0};
 	int ticks_ = 0;
 	std::vector<double> history_; /* game PC fps, one sample per half second; NaN = no signal */

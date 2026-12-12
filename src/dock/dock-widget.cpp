@@ -81,12 +81,12 @@ OptiFlowDock::~OptiFlowDock()
 
 QSize OptiFlowDock::sizeHint() const
 {
-	return QSize(300, showGraph_ ? 356 : 280);
+	return QSize(300, showGraph_ ? 376 : 300);
 }
 
 QSize OptiFlowDock::minimumSizeHint() const
 {
-	return QSize(230, showGraph_ ? 356 : 280);
+	return QSize(230, showGraph_ ? 376 : 300);
 }
 
 void OptiFlowDock::setGpu(int gpu)
@@ -164,6 +164,7 @@ void OptiFlowDock::tick()
 		watching_ = false;
 	}
 	obsFps_ = src_.obsFps ? src_.obsFps() : 0.0;
+	streaming_ = src_.streaming && src_.streaming();
 
 	for (int k = 0; k < 2; k++) {
 		double target = st_.have_load[k] ? double(st_.load[k]) : 0.0;
@@ -280,8 +281,10 @@ void OptiFlowDock::paintEvent(QPaintEvent *)
 	p.drawText(QRectF(x, y, cw, 16), Qt::AlignLeft | Qt::AlignVCenter, QStringLiteral("GAME PC FPS"));
 
 	{
-		QString pill = !pluginFound_ ? QStringLiteral("PLUGIN NOT FOUND") : live ? QStringLiteral("LIVE") : QStringLiteral("NO SIGNAL");
-		QColor pc = live ? kGood : faint;
+		/* the pill is the stream's state: LIVE only while streaming */
+		const bool onAir = pluginFound_ && streaming_;
+		QString pill = !pluginFound_ ? QStringLiteral("PLUGIN NOT FOUND") : onAir ? QStringLiteral("LIVE") : QStringLiteral("OFFLINE");
+		QColor pc = onAir ? kGood : faint;
 		QFont pf = pxFont(base, 10, QFont::Bold, 0.8);
 		QFontMetricsF fm(pf);
 		double tw = fm.horizontalAdvance(pill);
@@ -289,13 +292,13 @@ void OptiFlowDock::paintEvent(QPaintEvent *)
 		QRectF pr(x + cw - pw, y - 1, pw, ph);
 		QPainterPath pp;
 		pp.addRoundedRect(pr, ph / 2, ph / 2);
-		p.fillPath(pp, withAlpha(pc, live ? 0.16 : 0.12));
+		p.fillPath(pp, withAlpha(pc, onAir ? 0.16 : 0.12));
 		p.setPen(Qt::NoPen);
 		p.setBrush(pc);
 		p.drawEllipse(QPointF(pr.left() + 9, pr.center().y()), 3.0, 3.0);
 		p.setBrush(Qt::NoBrush);
 		p.setFont(pf);
-		p.setPen(live ? pc : muted);
+		p.setPen(onAir ? pc : muted);
 		p.drawText(QRectF(pr.left() + 15, pr.top(), pw - 19, ph), Qt::AlignLeft | Qt::AlignVCenter, pill);
 	}
 	y += 16 + 8;
@@ -428,7 +431,7 @@ void OptiFlowDock::paintEvent(QPaintEvent *)
 
 	/* ---------------- card 2: GPU engines ---------------- */
 	const double c2top = c1.bottom() + 10;
-	QRectF c2(pad, c2top, W - 2 * pad, inner + 16 + 8 + 2 * 36 + inner - 6);
+	QRectF c2(pad, c2top, W - 2 * pad, inner + 16 + 8 + 2 * 46 + inner - 8);
 	{
 		QPainterPath path;
 		path.addRoundedRect(c2, radius, radius);
@@ -467,9 +470,9 @@ void OptiFlowDock::paintEvent(QPaintEvent *)
 		p.drawText(QRectF(x + cw * 0.5, y, cw * 0.5, 16), Qt::AlignRight | Qt::AlignVCenter,
 			   have ? QStringLiteral("%1%").arg(int(std::lround(double(st_.load[k])))) : QStringLiteral("--"));
 
-		QRectF bar(x, y + 21, cw, 7);
+		QRectF bar(x, y + 22, cw, 14);
 		QPainterPath tp;
-		tp.addRoundedRect(bar, 3.5, 3.5);
+		tp.addRoundedRect(bar, 7, 7);
 		p.fillPath(tp, track);
 		/* tick marks at the warning thresholds */
 		p.setPen(QPen(withAlpha(fg, 0.18), 1.0));
@@ -481,12 +484,12 @@ void OptiFlowDock::paintEvent(QPaintEvent *)
 			QRectF fill = bar;
 			fill.setWidth(std::max(bar.height(), bar.width() * std::clamp(pct, 0.0, 100.0) / 100.0));
 			QPainterPath fp;
-			fp.addRoundedRect(fill, 3.5, 3.5);
+			fp.addRoundedRect(fill, 7, 7);
 			QLinearGradient lg(fill.topLeft(), fill.topRight());
 			lg.setColorAt(0.0, withAlpha(bc, 0.75));
 			lg.setColorAt(1.0, bc);
 			p.fillPath(fp, lg);
 		}
-		y += 36;
+		y += 46;
 	}
 }
