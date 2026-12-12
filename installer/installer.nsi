@@ -9,7 +9,7 @@ Unicode true
 !include "x64.nsh"
 
 !define PRODUCT     "Grouwdi-OBS-OptiFlowFG"
-!define VERSION     "1.2i"
+!define VERSION     "1.3a"
 !define PUBLISHER   "Grouwdi"
 !define UNINST_KEY  "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT}"
 !ifndef STAGE
@@ -117,6 +117,13 @@ Section "Plugin" SecMain
   File "${STAGE}\LICENSE.txt"
   File "${STAGE}\THIRD-PARTY-NOTICES.txt"
 
+  ; the OptiFlowFG dock is its own small OBS module, in a folder next to the plugin
+  RMDir /r "$APPDATA\obs-studio\plugins\${PRODUCT}-Dock"
+!ifdef DOCK
+  SetOutPath "$APPDATA\obs-studio\plugins\${PRODUCT}-Dock\bin\64bit"
+  File "${STAGE}\${PRODUCT}-Dock\bin\64bit\${PRODUCT}-Dock.dll"
+!endif
+
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "${PRODUCT} (OBS plugin)"
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
@@ -143,5 +150,6 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\bin"
   RMDir /r "$INSTDIR\data"
   RMDir "$INSTDIR"
+  RMDir /r "$APPDATA\obs-studio\plugins\${PRODUCT}-Dock"
   DeleteRegKey HKLM "${UNINST_KEY}"
 SectionEnd

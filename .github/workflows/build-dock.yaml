@@ -1,0 +1,34 @@
+name: Build OptiFlowFG dock
+
+on:
+  push:
+    branches: [dock]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (downloads OBS sources, obs-deps and Qt)
+        shell: pwsh
+        run: cmake --preset windows-x64 -DOPTIFLOWFG_DOCK=ON
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build --preset windows-x64 --parallel
+
+      - name: Collect the DLL
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Get-ChildItem build_x64 -Recurse -Include Grouwdi-OBS-OptiFlowFG-Dock.dll,Grouwdi-OBS-OptiFlowFG-Dock.pdb |
+            Where-Object { $_.FullName -notmatch 'rundir' } | Copy-Item -Destination out
+          Get-ChildItem out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dock-windows-x64
+          path: out/
+          if-no-files-found: error

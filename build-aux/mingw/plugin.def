@@ -10,3 +10,5 @@ EXPORTS
   obs_module_get_string
   obs_module_lookup
   obs_module_text
+  optiflowfg_status_get
+  optiflowfg_load_watch

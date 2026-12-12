@@ -2,6 +2,15 @@ cmake_minimum_required(VERSION 3.28...3.30)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/common/bootstrap.cmake" NO_POLICY_SCOPE)
 
+# The OptiFlowFG dock is its own small module: it is a Qt window, so it is built with OBS's own
+# compiler and Qt (on GitHub's Windows builders), while the main plugin keeps its own build.
+option(OPTIFLOWFG_DOCK "Build the OptiFlowFG dock module instead of the main plugin" OFF)
+if(OPTIFLOWFG_DOCK)
+  set(_name "${_name}-Dock")
+  set(ENABLE_FRONTEND_API ON CACHE BOOL "" FORCE)
+  set(ENABLE_QT ON CACHE BOOL "" FORCE)
+endif()
+
 project(${_name} VERSION ${_version})
 
 option(ENABLE_FRONTEND_API "Use obs-frontend-api for UI functionality" OFF)
@@ -34,9 +43,16 @@ if(ENABLE_QT)
   )
 endif()
 
+if(OPTIFLOWFG_DOCK)
+  target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/dock/dock-module.cpp src/dock/dock-widget.cpp src/dock/dock-widget.hpp)
+  target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE src)
+  set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
+  return()
+endif()
+
 target_sources(
   ${CMAKE_PROJECT_NAME}
-  PRIVATE src/plugin-main.c src/capture-smoother-filter.c src/sc-core.c src/sc-timing.c src/sc-flowmath.c
+  PRIVATE src/plugin-main.c src/optiflowfg-api.c src/capture-smoother-filter.c src/sc-core.c src/sc-timing.c src/sc-flowmath.c
           src/sc-live.c
 )
 

@@ -62,7 +62,7 @@ CFLAGS=(-O2 -DWIN32 -D_WIN32_WINNT=0x0A00 -include "$HERE/msvc_shim.h"
 	${EXTRA_CFLAGS:-})
 # EXTRA_CFLAGS=-DFG_DEV_TOOLS adds the development tools (Save sample frames); leave it unset
 # for public releases
-for f in plugin-main capture-smoother-filter sc-core sc-timing sc-flowmath sc-png sc-live motion-smoother-filter sc-gpu game-fps-source nvenc-load; do
+for f in plugin-main optiflowfg-api capture-smoother-filter sc-core sc-timing sc-flowmath sc-png sc-live motion-smoother-filter sc-gpu game-fps-source nvenc-load; do
 	$CC "${CFLAGS[@]}" -c "$ROOT/src/$f.c" -o "$B/$f.o"
 done
 $CC "${CFLAGS[@]}" -c "$B/plugin-support.c" -o "$B/plugin-support.o"
@@ -76,6 +76,17 @@ mkdir -p "$S/$NAME/bin/64bit" "$S/$NAME/data/locale"
 cp "$B/$NAME.dll" "$S/$NAME/bin/64bit/"
 cp "$ROOT/data/motion-smoother.effect" "$S/$NAME/data/"
 cp "$ROOT/data/locale/en-US.ini" "$S/$NAME/data/locale/"
+# the OptiFlowFG dock is built separately (GitHub's Windows builders, OBS's own compiler and
+# Qt); pass its DLL as DOCK_DLL=/path/Grouwdi-OBS-OptiFlowFG-Dock.dll to include it
+DOCK_ARGS=()
+ZIP_DOCK=()
+if [ -n "${DOCK_DLL:-}" ]; then
+	mkdir -p "$S/$NAME-Dock/bin/64bit"
+	cp "$DOCK_DLL" "$S/$NAME-Dock/bin/64bit/$NAME-Dock.dll"
+	DOCK_ARGS=(-DDOCK)
+	ZIP_DOCK=("$NAME-Dock")
+	echo "  with the dock: $DOCK_DLL"
+fi
 crlf() { sed 's/\r$//; s/$/\r/' "$1" > "$2"; }
 crlf "$ROOT/README.md" "$S/README.txt"
 crlf "$ROOT/LICENSE" "$S/LICENSE.txt"
@@ -83,11 +94,11 @@ crlf "$ROOT/THIRD-PARTY-NOTICES.txt" "$S/THIRD-PARTY-NOTICES.txt"
 crlf "$ROOT/installer/INSTALL.txt" "$S/INSTALL.txt"
 
 rm -f "$OUT/$NAME-$VERSION-Windows.zip"
-(cd "$S" && zip -qr "$OUT/$NAME-$VERSION-Windows.zip" INSTALL.txt README.txt LICENSE.txt THIRD-PARTY-NOTICES.txt "$NAME")
+(cd "$S" && zip -qr "$OUT/$NAME-$VERSION-Windows.zip" INSTALL.txt README.txt LICENSE.txt THIRD-PARTY-NOTICES.txt "$NAME" "${ZIP_DOCK[@]}")
 echo "  $OUT/$NAME-$VERSION-Windows.zip"
 
 if command -v makensis >/dev/null; then
-	makensis -V2 -DSTAGE="$S" -DOUTFILE="$OUT/$NAME-$VERSION-Setup.exe" "$ROOT/installer/installer.nsi"
+	makensis -V2 "${DOCK_ARGS[@]}" -DSTAGE="$S" -DOUTFILE="$OUT/$NAME-$VERSION-Setup.exe" "$ROOT/installer/installer.nsi"
 	rm -f "$OUT/$NAME-$VERSION-Setup.zip"
 	(cd "$OUT" && zip -q "$NAME-$VERSION-Setup.zip" "$NAME-$VERSION-Setup.exe")
 	echo "  $OUT/$NAME-$VERSION-Setup.exe (and .zip)"
