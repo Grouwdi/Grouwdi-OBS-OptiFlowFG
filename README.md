@@ -16,6 +16,14 @@ Grouwdi-OBS-OptiFlowFG finds those repeated frames and replaces each one with a 
 in-between frame, built from the motion before and after it. Your stream still runs at 60
 FPS, but now every one of those frames moves.
 
+The whole point is simple: make sure all 60 frames that reach Twitch, YouTube and Kick are
+real motion, every second of the stream.
+
+Version 1.2 makes the plugin a lot lighter. The optical flow now only does work when a frame
+actually needs filling, so when your game PC is sending a full 60 it sits idle, and when it
+isn't, it only works on the frames that need it. Less GPU load, more room for higher quality
+settings, and a new dock so you can watch it all happen while you play.
+
 - Built for **Windows** and OBS's **Direct3D 11** renderer
 - Measures motion with **NVIDIA's hardware optical flow engine**, through NVIDIA's own driver API
 - Only fills repeated frames: **real frames are never changed** in the recommended mode
@@ -80,6 +88,14 @@ held 60 FPS the whole time.
 Without the plugin, about 1 in every 3 frames on that stream would have been a repeat,
 which viewers see as stutter.
 
+To be clear, this was an extreme case. My game PC was only sending about 41 FPS, so the
+plugin had to build almost a third of everything viewers saw, and it still held a steady 60
+the whole time. That's how much it can take on. Since then I've fixed most of what was
+causing those missing frames on my setup (see
+[Why frames go missing](#why-frames-go-missing-on-a-dual-pc-setup)), and with 1.2's changes
+the plugin does far less work for the same result. On a normal night now it only has to fill
+a handful of frames, and the optical flow sits idle the rest of the time.
+
 ### When motion can't be tracked
 
 ![During a chaotic moment the plugin shows a soft blend of the two real frames instead of a torn frame](docs/images/fast-motion-blend.gif)
@@ -94,7 +110,19 @@ All examples were captured with version 1.1.
 
 ---
 
-## What's new in 1.1
+## What's new in 1.2
+
+| Change | What it means for your stream |
+|---|---|
+| **Optical flow only runs when a frame actually needs filling** | In "Fill missing frames only", motion is measured only for the frames a missing frame gets built from, not every frame. When your game PC sends a full 60, the optical flow does nothing at all. At a steady 50 FPS it runs about 1 time in 6. That frees up a lot of GPU for higher settings. Needs one more frame of video delay (see [Video delay](#video-delay)); without it, the plugin measures every frame like before and says so in the log |
+| **GPU work queue: 2 frames ahead** | Lets the GPU's motion work run a frame longer before OBS needs it, so OBS almost never waits on the GPU. In my tests it cut the frames OBS missed by about 8 times, even at a heavier motion detail than before |
+| **2560 optical flow width is back** | Full 1440p motion measuring. Removed in 1.1 because it overloaded the GPU, back now that the two changes above make room for it |
+| **New dock: Grouwdi's OptiFlowFG** | A dock right inside OBS (**Docks** menu) that shows the real frames per second coming from your game PC, a 1-minute history graph, how many frames the plugin is filling, OBS's own frame rate, and live load bars for the GPU's video encoder and optical flow engine. Viewers never see it. See [OptiFlowFG dock](#optiflowfg-dock) |
+| **GPU time per step in the log** | Every 10 seconds the log shows how long each frame's GPU work took, split into before the optical flow, the optical flow engine itself, and after it |
+| **Checked top to bottom** | Every part of the plugin was gone over for memory leaks and anything that could break over a long stream, and run through its tests with memory checking on |
+| **Clearer "Fill up to" labels** | The labels no longer show a delay number that could be wrong; the tooltip explains the delay you need |
+
+## What changed in 1.1
 
 | Change | What it means for your stream |
 |---|---|
@@ -107,7 +135,7 @@ All examples were captured with version 1.1.
 | **Lighter on the CPU** | Repeat detection and motion averaging do less work per frame |
 | **One optical flow call per frame** | Uses NVIDIA's Optical Flow API 5.0 to get both motion directions in one call. Measured on an RTX 4070 Ti: about 0.6–0.9 ms less per frame. Falls back to two calls on older drivers |
 | **Overload guard** | If the optical flow can't keep up at 1920 width and OBS starts losing frames, the plugin drops back to 1280 by itself and says so in the log |
-| **Optical flow width tops out at 1920** | 2560 was removed: it was four times the work of 1280 and could overload the GPU. A saved 2560 setting moves to 1280 |
+| **Optical flow width tops out at 1920** | 2560 was removed: it was four times the work of 1280 and could overload the GPU (1.2 brings it back) |
 | **Repeat run-length report** | The log now shows how long each run of repeats was and how many were filled |
 | **Settings window no longer refreshes** | The filter's settings window used to rebuild itself every 10 seconds |
 | **New name** | Grouwdi-OBS-FrameGen is now Grouwdi-OBS-OptiFlowFG. The installer removes the old one and carries over your calibration |
@@ -132,13 +160,36 @@ Come hang out with me and my viewers:
 
 ---
 
+## Why frames go missing on a dual-PC setup
+
+This plugin is great for dual-PC setups, and building it taught me a lot about where the
+stutter actually comes from. Your capture card takes a picture 60 times a second. If the game
+PC doesn't have a new frame ready for one of those, the card sends the last one again. Plenty
+of normal gaming setups make that happen:
+
+| On the game PC | Why it causes repeated or lost frames |
+|---|---|
+| **G-SYNC / variable refresh rate** | Your monitor shows each frame the moment it's done. The capture card runs at a fixed 60, so the two don't line up |
+| **Big, high-resolution monitors** (ultrawide, 1440p and up) | Heavier to run, so the game dips below 60 more often |
+| **Frame Generation in games** (like DLSS Frame Generation) | Generated frames don't always reach the capture side the same way real ones do, depending on how you capture |
+| **Cloning your monitor to the capture card** | The clone only sends the newest frame in each 1/60 of a second. If two frames land close together, one of them never reaches the card, even when the game says it's running steady |
+| **Frame caps inside the game** | In my testing a game's own frame cap was a big one. Capped at 50 in the game, my game PC showed a solid 50, but the capture side dropped toward 40. Switching to the NVIDIA driver's cap instead (**NVIDIA Control Panel** > **Manage 3D settings** > **Program Settings** > your game > **Max Frame Rate**) gave a steady 50, minute after minute |
+
+So if you see drops, try turning off the in-game frame cap and using the driver's one
+instead. That's what fixed it on my setup. It won't be the answer for every game or every
+setup, but it's worth trying first.
+
+Whatever still slips through, the plugin fills, so your stream stays a smooth 60.
+
+---
+
 ## Quick setup
 
 ### 1. Install
 
 1. Close OBS.
-2. Download `Grouwdi-OBS-OptiFlowFG-1.1-Setup.zip` from
-   [Releases](../../releases), extract it, and run `Grouwdi-OBS-OptiFlowFG-1.1-Setup.exe`.
+2. Download `Grouwdi-OBS-OptiFlowFG-1.2-Setup.zip` from
+   [Releases](../../releases), extract it, and run `Grouwdi-OBS-OptiFlowFG-1.2-Setup.exe`.
    Accept the administrator prompt.
    - Windows may show **"Windows protected your PC"** because the installer isn't code-signed.
      Click **More info**, then **Run anyway**.
@@ -150,6 +201,9 @@ Come hang out with me and my viewers:
 1. Start OBS.
 2. Right-click your **capture card source** > **Filters**.
 3. Under **Effect Filters**, click **+** > **Motion Smoother (NVIDIA)**.
+4. Optional, but I recommend it: open **Docks** > **Grouwdi's OptiFlowFG** and drag the
+   dock wherever you like. It shows what your game PC is really sending and what the plugin
+   is doing. See [OptiFlowFG dock](#optiflowfg-dock).
 
 ### 3. Pick your settings
 
@@ -159,19 +213,23 @@ The **Higher quality** column is what I stream with.
 | Setting | Default | Higher quality |
 |---|---|---|
 | Smoothness vs. ghosting | Fill missing frames only | Fill missing frames only |
-| Video delay (frames) | 3 | 5 |
+| Video delay (frames) | 3 | 7 |
 | Fill up to | 2 repeats in a row | 4 repeats in a row |
+| GPU work queue | 1 frame ahead | 2 frames ahead |
+| Measure motion only when a frame needs filling | On (used once the delay has room for it) | On |
 | Optical flow quality | Medium | Slow |
-| Optical flow resolution (width) | 1280 | 1280 |
+| Optical flow resolution (width) | 1280 | 2560 |
 | Motion detail | Standard (4x4) | Fine (2x2) |
 | Clean up stray motion vectors | On | On |
 | Fall back where motion can't be tracked | On | On |
 | Occlusion-aware blending | Off | Off |
 
-**Higher quality** was tested on a GeForce RTX 4070 Ti while OBS ran six NVENC encodes at
-once (YouTube horizontal and vertical, Twitch with two video tracks, a recording and the
-replay buffer). It held a full 60 FPS for over an hour. See [GPU load](#gpu-load-read-this-before-maxing-out-settings)
-before going higher than that.
+**Higher quality** is what I stream with now. I tested it on a GeForce RTX 4070 Ti with
+YouTube (horizontal and Shorts), a 3-minute replay recording and the replay buffer running,
+playing Cyberpunk 2077 at 40–50 FPS on the game PC. Every missing frame got filled and OBS
+held 60 FPS, waiting less than 1 ms per frame on the plugin on average. If your GPU is doing
+a lot more than mine, see [GPU load](#gpu-load-read-this-before-maxing-out-settings) first.
+If it can't keep up, the plugin drops the width back to 1280 by itself.
 
 ### 4. Fix audio sync (only if needed)
 
@@ -179,7 +237,7 @@ before going higher than that.
 > if you hear or feel the audio running ahead of the video. Otherwise, skip it.
 
 The filter holds the video back a few frames so it can see ahead: about 17 ms per frame at
-60 FPS (3 frames = 50 ms, 5 frames = 83 ms). Delay your audio by the same amount:
+60 FPS (3 frames = 50 ms, 7 frames = 117 ms). Delay your audio by the same amount:
 
 **Edit** > **Advanced Audio Properties** > your capture card's audio > **Sync Offset**
 
@@ -197,7 +255,25 @@ GPU is also running your encoders. If the GPU falls behind, **OBS itself starts 
 frames**, and every output (Twitch, YouTube, Kick, recordings) gets fewer than 60 FPS.
 YouTube reports this as *"not receiving enough video to maintain smooth streaming"*.
 
-What I measured on an RTX 4070 Ti with six NVENC encodes running, Slow quality, width 1280:
+**1.2 changes the math a lot.** With "Measure motion only when a frame needs filling" on, the
+optical flow only runs for frames that need filling. Here's how long the optical flow engine
+took for each of those frames on my RTX 4070 Ti (Slow quality, Fine motion detail, streams
+running):
+
+| Width | Optical flow engine time per frame that needs it |
+|---|---|
+| 1280 | about 4.5 ms |
+| 1920 | about 9.5–10.5 ms |
+| 2560 | about 17 ms |
+
+At 2560 that's more than one 60 FPS frame (16.7 ms), which is why 2560 only works with
+both **GPU work queue: 2 frames ahead** and **Measure motion only when a frame needs
+filling**. That gives each one at least two frames of time. Without them, 2560 overloads my
+card right away. The harder your game PC struggles, the more often it runs: about 10 times a
+second at 50 FPS, about 18 at 40 FPS.
+
+From 1.1, measuring every frame (the way it still works when the delay has no room for the
+new mode), with six NVENC encodes running, Slow quality, width 1280:
 
 | Motion detail | OBS frame rate | Time the filter took per frame (budget: 16.7 ms) |
 |---|---|---|
@@ -211,7 +287,7 @@ on your whole setup, not just your GPU.
 | Setting | GPU cost |
 |---|---|
 | **Finest** motion detail | Heaviest: about twice the optical flow time of Fine, per NVIDIA's own figures |
-| **1920** width | More than twice the work of 1280 |
+| **1920** width | More than twice the work of 1280 (2560: four times) |
 | **Slow** quality | Adds CUDA work on top of the optical flow hardware |
 
 **How to check after changing settings:** open **View > Stats** in OBS. If **Frames missed
@@ -244,11 +320,14 @@ recommended mode only generates frames where one was actually missing.
 ### Fill up to
 **What it's for:** how long a run of repeated frames gets filled.
 
-| Setting | Needs video delay | Fills games running as low as |
+| Setting | Needs video delay (more with the options below) | Fills games running as low as |
 |---|---|---|
 | 2 repeats in a row (default) | 3 | 20 FPS |
 | 3 repeats in a row | 4 | 15 FPS |
 | 4 repeats in a row | 5 | 12 FPS |
+
+Add 1 frame of delay for **GPU work queue: 2 frames ahead**, and 1 more for **Measure motion
+only when a frame needs filling**. For example, 4 repeats with both needs delay 7.
 
 Frames made across a longer gap can show more ghosting on fast motion. If the delay is too
 low for the setting, the plugin fills as many as the delay allows and says so in its status.
@@ -256,8 +335,10 @@ low for the setting, the plugin fills as many as the delay allows and says so in
 ### Video delay
 **What it's for:** letting the filter see the next real frame before it fills a gap.
 **How it works:** the video runs a few frames behind live. It needs at least one more frame
-than the **Fill up to** setting. Higher values also help the other smoothness modes on
-uneven motion. Add about 17 ms of audio Sync Offset per frame of delay at 60 FPS.
+than the **Fill up to** setting, plus one for **GPU work queue: 2 frames ahead**, plus one
+for **Measure motion only when a frame needs filling**. Higher values also help the other
+smoothness modes on uneven motion. Add about 17 ms of audio Sync Offset per frame of delay
+at 60 FPS.
 
 ### Optical flow quality
 **What it's for:** trading GPU work for more accurate motion.
@@ -272,9 +353,11 @@ fast camera turns, the edges of moving objects, and fine detail like grass.
 | Slow | Slower performance, highest quality | Optical flow hardware **plus CUDA** pre- and post-processing |
 
 ### Optical flow resolution
-**What it's for:** the image size motion is measured at: 640, 960, 1280 (recommended) or
-1920 (high GPU load). 1280 is what the plugin was tuned and tested at. It never goes above
-your source's own width, and with Finest motion detail it's held at 1280.
+**What it's for:** the image size motion is measured at: 640, 960, 1280 (recommended), 1920
+(high GPU load) or 2560 (full 1440p, highest GPU load). 1280 is what the plugin was tuned
+at. It never goes above your source's own width. Finest motion detail holds it at 1280 on a
+16:9 source to keep the work per frame safe; Fine can use 2560. For 1920 and 2560, turn on
+**GPU work queue: 2 frames ahead** and **Measure motion only when a frame needs filling**.
 
 ### Motion detail
 **What it's for:** how finely motion is mapped for the generated frames.
@@ -287,6 +370,21 @@ your source's own width, and with Finest motion detail it's held at 1280.
 
 Finer detail gives cleaner edges and less smearing around small or fast-moving things. On
 GPUs without finer detail (RTX 20 / GTX 16 series), this stays at Standard.
+
+### GPU work queue
+**What it's for:** keeping OBS from waiting on the GPU.
+**How it works:** with **2 frames ahead**, the GPU gets an extra frame to finish its motion
+work before OBS needs the result. OBS rarely has to wait, so heavier settings cost far fewer
+dropped frames. It adds one frame of video delay.
+
+### Measure motion only when a frame needs filling
+**What it's for:** saving the optical flow for the frames that matter.
+**How it works:** in "Fill missing frames only", motion is only needed for a new frame that
+comes right after a repeated one, since that's the pair the missing frame is built from. With
+this on, every frame is only checked (new or repeat), and the optical flow runs a frame later
+for just those frames. On by default, and only used once the video delay has one extra frame
+of room, so it never makes **Fill up to** fill less. If the delay is too short, the log
+says how much to raise it. The other smoothness modes always measure every frame.
 
 ### Clean up stray motion vectors
 **What it's for:** removing small warps and wobbles.
@@ -320,10 +418,34 @@ When the picture changes completely (a cutscene cut, a loading screen, alt-tab),
 is generated across the cut. If a repeat lands right on a cut, it's shown as a soft blend.
 
 ### Overload guard
-If the optical flow can't keep up at 1920 width and OBS starts losing frames, the plugin
-drops the width to 1280 by itself and writes a warning to the OBS log. It doesn't change
+If the optical flow can't keep up at 1920 or 2560 width and OBS starts losing frames, the
+plugin drops the width to 1280 by itself and writes a warning to the OBS log. The setting
+itself still shows what you picked; changing any setting or restarting OBS gives it another
+try. It doesn't change
 Motion detail or Optical flow quality for you; see
 [GPU load](#gpu-load-read-this-before-maxing-out-settings) for those.
+
+### OptiFlowFG dock
+**What it's for:** seeing, at a glance, what your game PC is really sending and how hard the
+plugin is working, without anything showing up on stream.
+**How to use it:** **Docks** > **Grouwdi's OptiFlowFG**, then drag it wherever you want it.
+
+![The OptiFlowFG dock (example numbers): Game PC FPS with a 1-minute history graph, frames filled, OBS frame rate, and GPU encoder and optical flow load bars](docs/images/dock.png)
+
+| Part | What it shows |
+|---|---|
+| **LIVE / OFFLINE** | Green **LIVE** while you're streaming, grey **OFFLINE** when you're not |
+| **Game PC FPS** | Real new frames per second coming from the capture card (at most 60). Green at full speed, yellow when a few are missing, red when a lot are. Shows `--` when Motion Smoother isn't running |
+| **History graph** | The last minute of Game PC FPS, with a dashed line at your OBS frame rate, so dips and waves are easy to spot |
+| **Filled** | How many frames per second the plugin is generating to fill the gaps |
+| **OBS** | OBS's own frame rate |
+| **Video encoder** | How busy the OBS PC's NVIDIA video encoder is, counting every stream and recording |
+| **Optical flow** | How busy the optical flow engine is |
+
+The load bars turn yellow at 70% and red at 90%. They're read straight from the NVIDIA
+driver and aren't the GPU's overall load. Right-click the dock to hide the history graph, or
+to pick which GPU the bars show if you have more than one. The dock only reads the GPU while
+it's open.
 
 ### Automatic calibration
 The filter learns, once, which way NVIDIA's optical flow reports motion on your PC, and
@@ -400,8 +522,10 @@ for the motion checks.
    by default).
 3. **Detect repeats:** a frame counts as repeated when fewer than 8 pixels changed by 2 or
    more brightness levels.
-4. **Measure motion:** for each new frame, one call to NVIDIA's optical flow engine measures
-   motion in both directions, forward and backward, against the previous real frame.
+4. **Measure motion:** one call to NVIDIA's optical flow engine measures motion in both
+   directions, forward and backward, against the previous real frame. With **Measure motion
+   only when a frame needs filling**, this happens a frame later and only for new frames that
+   follow a repeat; otherwise it's every new frame.
 5. **Clean up and check:** stray vectors are replaced, and the forward and backward motion
    are checked against each other to find spots that can't be trusted.
 6. **Decide:** the timing engine looks ahead through the delay buffer. In "Fill missing
@@ -443,12 +567,15 @@ motion. See NVIDIA's
 
 | Line | Meaning |
 |---|---|
-| `loaded (version 1.1)` | The plugin loaded |
+| `loaded (version 1.2)` | The plugin loaded (the dock writes its own `[Grouwdi-OBS-OptiFlowFG-Dock] loaded` line) |
 | `GPU optical flow ready: source 2560x1440, flow 1280x720, motion detail 4x4, delay 3 frames, fill up to 2 repeats` | The filter started with these settings |
 | `Optical flow: one call for both directions.` | Using the faster Optical Flow API 5.0 path (older drivers say `two calls per frame`) |
 | `flow direction: loaded from saved calibration` | Calibration reused; filling works right away |
 | `Last 10 s: 598 new frames, 2 repeated, 2 smoothed (pan 0, timing 0, fill 2) ... GPU wait avg 0.60 ms ... CPU work per frame avg 1.70 ms` | Every 10 seconds: frames that arrived, repeats found, frames filled, and how long OBS waited on the filter |
 | `Repeated frames by run length (1 / 2 / 3 / 4 / 5+ in a row): filled 50/2/0/0/0 of 50/2/0/0/0.` | How long each run of repeats was, and how many were filled |
+| `Motion measured only when needed: optical flow ran for 100 of 600 frames.` | How often the optical flow actually ran in those 10 seconds |
+| `GPU time per frame (100 frames with optical flow): before the optical flow avg 1.10 ms ..., optical flow engine avg 10.70 ms ..., after it avg 0.70 ms ... Total avg 12.50 ms` | How long each frame's GPU work took, step by step |
+| `Measuring motion on every frame: ... Raise the delay to 4 to use it.` | Motion only when needed is on, but the video delay has no room for it yet |
 | `The optical flow can't keep up at optical flow width 1920 ...` | The overload guard stepped the width down to 1280 |
 
 New frames plus repeated frames should add up to about 600 every 10 seconds (60 FPS). If
@@ -506,8 +633,8 @@ objects can show.
 | 50–59 FPS | Fills the occasional repeated frame |
 | 30–49 FPS | Fills frequent single repeats |
 | 20–29 FPS | Fills up to two repeats in a row (default) |
-| 15–19 FPS | Fills up to three in a row with **Fill up to 3** and delay 4 |
-| 12–14 FPS | Fills up to four in a row with **Fill up to 4** and delay 5 |
+| 15–19 FPS | Fills up to three in a row with **Fill up to 3** and delay 4 (more with the [delay options](#fill-up-to)) |
+| 12–14 FPS | Fills up to four in a row with **Fill up to 4** and delay 5 (more with the [delay options](#fill-up-to)) |
 | Below 12 FPS, or freezes of 5 frames or longer | Shown as-is: too far apart to bridge |
 
 ### Also important to check
@@ -517,7 +644,8 @@ OBS, so the plugin has less to fill and can polish your stream even further.
 
 | Check | Where | Why it helps |
 |---|---|---|
-| **Use an OBS projector instead of Windows display cloning** | On the gaming PC: set Windows to **Extend** your displays (not Duplicate), capture the game in OBS there, and open a **Fullscreen Projector** on the display that feeds the capture card | Cloning ties the capture card's output to your main monitor's timing, which adds repeats. A projector sends the capture card its own steady signal. |
+| **Use the NVIDIA driver's frame cap, not the game's** | On the gaming PC: **NVIDIA Control Panel** > **Manage 3D settings** > **Program Settings** > your game > **Max Frame Rate**, and turn the in-game cap off | In my testing the in-game cap made the capture side lose frames even though the game showed a steady frame rate. See [Why frames go missing](#why-frames-go-missing-on-a-dual-pc-setup) |
+| **Cloning vs. an OBS projector on the gaming PC** | Cloning: Windows **Duplicate** to the capture card. Projector: **Extend**, capture the game in OBS there and open a **Fullscreen Projector** on the capture card's display | Both work. Cloning passes in-game Frame Generation through to the capture card. OBS Game Capture on the gaming PC doesn't pick up DLSS Frame Generation frames, so a projector only sends the game's real frames. If you use cloning, the frame cap tip above matters most |
 | **Test Buffering on the capture card source, on and off** | OBS PC: capture card source **Properties** > **Buffering** | On smooths out the card's frame timing, but **can delay the card's audio or put it out of sync with the picture**. Worth trying, but check your audio when you turn it on. See [Capture card Buffering](#capture-card-buffering-test-it-both-ways) |
 | **Set OBS to High priority** | OBS **Settings** > **Advanced** > **Process Priority: High** (on each PC running OBS) | Keeps Windows from starving OBS of CPU time while a game or other apps are busy |
 | **Hardware-accelerated GPU scheduling on** | OBS PC: Windows **Settings > System > Display > Graphics** | NVIDIA notes optical flow through CUDA runs slower with it off (see [Requirements](#requirements)) |
@@ -581,6 +709,7 @@ every 100 frames were generated instead of real, which is where the
 ## Uninstall
 
 Windows **Settings > Apps > Installed apps > Grouwdi-OBS-OptiFlowFG (OBS plugin) > Uninstall**.
+This removes the dock too.
 The saved calibration is kept in
 `%APPDATA%\obs-studio\plugin_config\Grouwdi-OBS-OptiFlowFG` and can be deleted too.
 
@@ -598,12 +727,28 @@ build-aux/mingw/build.sh /path/to/obs-studio-31.1.1 [/path/to/simde]
 This writes the plugin, the manual-install zip and (with NSIS installed) the installer to
 `release/`. Needs `x86_64-w64-mingw32-gcc`, `zip`, and optionally `makensis`.
 
-The CMake files from the official OBS plugin template are also included, for building with
-Visual Studio 2022 (`cmake --preset windows-x64`). That route hasn't been tested yet.
+The dock is a Qt window, so it has to be built with the same compiler and Qt that OBS
+uses. It's built with Visual Studio 2022 from the official OBS plugin template's CMake files,
+on GitHub's Windows build machines (`.github/workflows/build-dock.yaml`):
+
+```
+cmake --preset windows-x64 -DOPTIFLOWFG_DOCK=ON
+cmake --build --preset windows-x64
+```
+
+Then pass the dock's DLL to the release script to include it in the zip and installer:
+
+```
+DOCK_DLL=/path/to/Grouwdi-OBS-OptiFlowFG-Dock.dll build-aux/mingw/build.sh /path/to/obs-studio-31.1.1 [/path/to/simde]
+```
+
+The dock reads its numbers from the main plugin through two small exported C functions
+(`src/optiflowfg-api.h`), so the two can be built with different compilers.
 
 | Folder | Contents |
 |---|---|
 | `src/` | Plugin source (C) |
+| `src/dock/` | The OptiFlowFG dock (C++ / Qt) |
 | `src/kernels/` | Optional CUDA kernels for motion checks (off by default; prebuilt as PTX in `src/sc-kernels-ptx.h`) |
 | `data/` | Shader (`motion-smoother.effect`) and UI text |
 | `third_party/` | NVIDIA Optical Flow API 5.0 headers (MIT) and FFmpeg's `dynlink_cuda.h` (MIT) |
@@ -611,6 +756,7 @@ Visual Studio 2022 (`cmake --preset windows-x64`). That route hasn't been tested
 | `test/` | Test harnesses that run the filters against stubbed OBS functions (see `test/README.txt`) |
 | `reference/` | Python reference model used to design and verify the timing engine |
 | `build-aux/mingw/` | Release build script |
+| `.github/workflows/` | Windows build for the dock |
 
 ## License
 

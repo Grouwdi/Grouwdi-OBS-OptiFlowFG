@@ -38,28 +38,6 @@ double sc_live_rate(uint32_t frames, uint64_t elapsed_ns)
 	return (double)frames * 1e9 / (double)elapsed_ns;
 }
 
-uint32_t sc_live_load_color(double pct, uint32_t low, uint32_t mid, uint32_t high)
-{
-	if (pct >= SC_LIVE_LOAD_HIGH)
-		return high;
-	if (pct >= SC_LIVE_LOAD_MID)
-		return mid;
-	return low;
-}
-
-double sc_live_smooth(double shown, double target)
-{
-	if (target < 0.0)
-		target = 0.0;
-	if (target > 100.0)
-		target = 100.0;
-	double v = shown + 0.35 * (target - shown);
-	/* land exactly on the reading once close, so 0% and 100% are reachable */
-	if (v - target < 0.5 && target - v < 0.5)
-		v = target;
-	return v;
-}
-
 void sc_live_init(void)
 {
 	memset(&g, 0, sizeof(g));

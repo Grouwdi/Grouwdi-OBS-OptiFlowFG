@@ -90,29 +90,6 @@ int main(void)
 	CHECK(sc_live_rate(30, 500 * MS) == 60.0, "rate helper");
 	CHECK(sc_live_rate(5, 0) == 0.0, "rate helper with no time");
 
-	/* encoder load bar: colors at the thresholds, smoothing reaches the reading */
-	CHECK(sc_live_load_color(0.0, 1, 2, 3) == 1, "0%% is low color");
-	CHECK(sc_live_load_color(69.9, 1, 2, 3) == 1, "69.9%% is low color");
-	CHECK(sc_live_load_color(70.0, 1, 2, 3) == 2, "70%% is mid color");
-	CHECK(sc_live_load_color(89.9, 1, 2, 3) == 2, "89.9%% is mid color");
-	CHECK(sc_live_load_color(90.0, 1, 2, 3) == 3, "90%% is high color");
-	CHECK(sc_live_load_color(100.0, 1, 2, 3) == 3, "100%% is high color");
-	{
-		double v = 0.0;
-		for (int i = 0; i < 40; i++)
-			v = sc_live_smooth(v, 100.0);
-		CHECK(v == 100.0, "smoothing reaches 100: got %.3f", v);
-		for (int i = 0; i < 40; i++)
-			v = sc_live_smooth(v, 0.0);
-		CHECK(v == 0.0, "smoothing reaches 0: got %.3f", v);
-		v = sc_live_smooth(50.0, 250.0);
-		CHECK(v <= 100.0 && v > 50.0, "readings over 100 are clamped: got %.3f", v);
-		v = sc_live_smooth(50.0, -5.0);
-		CHECK(v >= 0.0 && v < 50.0, "readings under 0 are clamped: got %.3f", v);
-		v = sc_live_smooth(40.0, 60.0);
-		CHECK(v > 40.0 && v < 60.0, "one step moves part of the way: got %.3f", v);
-	}
-
 	sc_live_free();
 	printf(fails ? "%d FAILED\n" : "live_test: all passed\n", fails);
 	return fails != 0;

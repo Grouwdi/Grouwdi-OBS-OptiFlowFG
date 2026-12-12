@@ -1,6 +1,6 @@
 /*
  * Grouwdi-OBS-OptiFlowFG - live frame counts shared between Motion Smoother and the
- * "Game PC FPS" source.
+ * OptiFlowFG dock.
  *
  * Motion Smoother reports every frame it takes in (new or repeated) and every frame it
  * generates. The counts are turned into per-second rates over a rolling 1-second window,
@@ -42,14 +42,6 @@ bool sc_live_get(struct sc_live_rates *out, uint64_t now_ns);
 
 /* Pure helper, also used by the tests: frames counted over elapsed_ns -> per second. */
 double sc_live_rate(uint32_t frames, uint64_t elapsed_ns);
-
-/* Encoder load bar helpers (pure, tested): the color for a load in percent (below 70: low,
- * 70 to below 90: mid, 90 and up: high), and one smoothing step toward a new reading,
- * clamped to 0-100. */
-#define SC_LIVE_LOAD_MID 70.0
-#define SC_LIVE_LOAD_HIGH 90.0
-uint32_t sc_live_load_color(double pct, uint32_t low, uint32_t mid, uint32_t high);
-double sc_live_smooth(double shown, double target);
 
 #ifdef __cplusplus
 }

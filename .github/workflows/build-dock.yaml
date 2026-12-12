@@ -2,7 +2,7 @@ name: Build OptiFlowFG dock
 
 on:
   push:
-    branches: [dock]
+    branches: [main, dock]
   workflow_dispatch:
 
 permissions:
@@ -36,7 +36,9 @@ jobs:
           path: out/
           if-no-files-found: error
 
+      # private build repo only: the release script picks the DLL up from this branch
       - name: Save the DLL to the dock-build branch
+        if: github.repository == 'Grouwdi/capture-smoother'
         shell: pwsh
         run: |
           git config user.name "Grouwdi"

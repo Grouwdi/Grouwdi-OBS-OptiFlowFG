@@ -16,7 +16,7 @@ Motion Smoother filter (mock NVIDIA GPU):
   frames only); combine with MH_GPU_AHEAD=2. Run the modes one at a time: the sample-frame
   test shares /tmp/mh_cfg.
   (Without -DFG_DEV_TOOLS the two sample-tool checks fail: that tool is compiled out.)
-Live frame counts behind the "Game PC FPS" source:
+Live frame counts behind the OptiFlowFG dock:
   gcc -O2 -I../src -I$L live_test.c ../src/sc-live.c -lpthread -lm -o lt && ./lt
 Retiming engine against reference vectors:
   gcc -O2 -I../src timing_test.c ../src/sc-timing.c -lm -o tt && ./tt vectors/*.csv

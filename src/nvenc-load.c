@@ -55,6 +55,7 @@ static nvml_name_fn p_name;
 static nvml_util_fn p_util[NVENC_LOAD_KINDS]; /* encoder; optical flow (newer drivers only) */
 static bool nvml_up;
 static bool warned;
+static bool announced; /* the GPU list is logged once per OBS session */
 
 static HMODULE load_nvml(void)
 {
@@ -153,16 +154,19 @@ static void *worker(void *unused)
 				pthread_mutex_lock(&g.lock);
 				int n = g.count;
 				pthread_mutex_unlock(&g.lock);
-				obs_log(LOG_INFO, "[Game PC FPS] GPU encoder load: reading from the NVIDIA driver, %d NVIDIA GPU(s)", n);
-				for (int i = 0; i < n; i++)
-					obs_log(LOG_INFO, "[Game PC FPS]   GPU %d: %s", i, g.names[i]);
-				if (!p_util[NVENC_LOAD_OFA])
-					obs_log(LOG_INFO, "[Game PC FPS] optical flow load: this NVIDIA driver doesn't report it");
+				if (!announced) {
+					announced = true;
+					obs_log(LOG_INFO, "GPU encoder load: reading from the NVIDIA driver, %d NVIDIA GPU(s)", n);
+					for (int i = 0; i < n; i++)
+						obs_log(LOG_INFO, "  GPU %d: %s", i, g.names[i]);
+					if (!p_util[NVENC_LOAD_OFA])
+						obs_log(LOG_INFO, "optical flow load: this NVIDIA driver doesn't report it");
+				}
 				warned = false;
 			} else {
 				retry_at = os_gettime_ns() + RETRY_NS;
 				if (!warned)
-					obs_log(LOG_WARNING, "[Game PC FPS] GPU encoder load: NVIDIA's nvml.dll isn't available (no NVIDIA driver?), will keep trying");
+					obs_log(LOG_WARNING, "GPU encoder load: NVIDIA's nvml.dll isn't available (no NVIDIA driver?), will keep trying");
 				warned = true;
 			}
 		} else if (nvml_up) {
@@ -203,7 +207,7 @@ void nvenc_load_free(void)
 	g.ready = false;
 }
 
-/* acquire/release are called from OBS's UI thread (source create/destroy) */
+/* acquire/release are only called from OBS's UI thread (the dock opening and closing) */
 void nvenc_load_acquire(void)
 {
 	if (!g.ready)

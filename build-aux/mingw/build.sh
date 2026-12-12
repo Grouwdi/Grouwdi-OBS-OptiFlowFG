@@ -62,7 +62,7 @@ CFLAGS=(-O2 -DWIN32 -D_WIN32_WINNT=0x0A00 -include "$HERE/msvc_shim.h"
 	${EXTRA_CFLAGS:-})
 # EXTRA_CFLAGS=-DFG_DEV_TOOLS adds the development tools (Save sample frames); leave it unset
 # for public releases
-for f in plugin-main optiflowfg-api capture-smoother-filter sc-core sc-timing sc-flowmath sc-png sc-live motion-smoother-filter sc-gpu game-fps-source nvenc-load; do
+for f in plugin-main optiflowfg-api capture-smoother-filter sc-core sc-timing sc-flowmath sc-png sc-live motion-smoother-filter sc-gpu nvenc-load; do
 	$CC "${CFLAGS[@]}" -c "$ROOT/src/$f.c" -o "$B/$f.o"
 done
 $CC "${CFLAGS[@]}" -c "$B/plugin-support.c" -o "$B/plugin-support.o"

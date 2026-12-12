@@ -28,7 +28,7 @@ enum { NVENC_LOAD_ENCODER, NVENC_LOAD_OFA, NVENC_LOAD_KINDS };
 void nvenc_load_init(void); /* module load */
 void nvenc_load_free(void); /* module unload */
 
-/* each user (a Game PC FPS source) holds a reference while it exists; the polling thread
+/* each user (the OptiFlowFG dock, while it is open) holds a reference while it exists; the polling thread
  * runs only while someone does */
 void nvenc_load_acquire(void);
 void nvenc_load_release(void);

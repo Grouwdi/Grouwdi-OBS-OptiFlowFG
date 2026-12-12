@@ -28,7 +28,7 @@ namespace {
 constexpr int kTickMs = 250;           /* 4 refreshes a second */
 constexpr int kSampleEvery = 2;        /* history sample every 2 ticks (half a second) */
 constexpr size_t kHistory = 120;       /* one minute of history */
-constexpr double kLoadMid = 70.0;      /* same thresholds as the Game PC FPS source */
+constexpr double kLoadMid = 70.0;      /* yellow from 70%, red from 90% */
 constexpr double kLoadHigh = 90.0;
 
 const QColor kGood(0x00, 0xC8, 0x53);  /* green  #00C853 */
@@ -72,6 +72,11 @@ OptiFlowDock::OptiFlowDock(const DockSource &src, QWidget *parent) : QWidget(par
 	history_.reserve(kHistory);
 	timer_.setInterval(kTickMs);
 	connect(&timer_, &QTimer::timeout, this, &OptiFlowDock::tick);
+	/* a dock behind another dock's tab is hidden and shown on every tab switch: keep the GPU
+	 * readings going for a while so that doesn't stop and restart them each time */
+	idleStop_.setSingleShot(true);
+	idleStop_.setInterval(30000);
+	connect(&idleStop_, &QTimer::timeout, this, [this]() { setWatching(false); });
 }
 
 OptiFlowDock::~OptiFlowDock()
@@ -127,6 +132,7 @@ void OptiFlowDock::shutdown()
 		return;
 	stopped_ = true;
 	timer_.stop();
+	idleStop_.stop();
 	setWatching(false);
 }
 
@@ -135,6 +141,7 @@ void OptiFlowDock::showEvent(QShowEvent *event)
 	QWidget::showEvent(event);
 	if (stopped_)
 		return;
+	idleStop_.stop();
 	tick();
 	timer_.start();
 }
@@ -143,7 +150,8 @@ void OptiFlowDock::hideEvent(QHideEvent *event)
 {
 	QWidget::hideEvent(event);
 	timer_.stop();
-	setWatching(false); /* nothing polls the GPU while the dock is closed */
+	if (!stopped_)
+		idleStop_.start(); /* nothing polls the GPU once the dock has been closed a while */
 }
 
 void OptiFlowDock::tick()

@@ -1,5 +1,5 @@
-Grouwdi-OBS-OptiFlowFG 1.3a - manual install
-(Or run Grouwdi-OBS-OptiFlowFG-1.3a-Setup.exe, which does all of this for you.)
+Grouwdi-OBS-OptiFlowFG 1.2 - manual install
+(Or run Grouwdi-OBS-OptiFlowFG-1.2-Setup.exe, which does all of this for you.)
 
 1. Close OBS.
 2. If you used an earlier version, delete its folder first. Any of:
@@ -10,13 +10,17 @@ Grouwdi-OBS-OptiFlowFG 1.3a - manual install
    and so is the 1.0 calibration.)
    If you installed 1.0 with its installer, you can uninstall "Grouwdi-OBS-FrameGen" from
    Windows Settings > Apps instead.
-3. Copy the "Grouwdi-OBS-OptiFlowFG" folder from this zip into
+3. Copy both folders from this zip, "Grouwdi-OBS-OptiFlowFG" and "Grouwdi-OBS-OptiFlowFG-Dock",
+   into
       C:\ProgramData\obs-studio\plugins\
    (paste that path into File Explorer's address bar; administrator rights needed).
    You should end up with:
       C:\ProgramData\obs-studio\plugins\Grouwdi-OBS-OptiFlowFG\bin\64bit\Grouwdi-OBS-OptiFlowFG.dll
+      C:\ProgramData\obs-studio\plugins\Grouwdi-OBS-OptiFlowFG-Dock\bin\64bit\Grouwdi-OBS-OptiFlowFG-Dock.dll
 4. Start OBS. Help > Log Files > View Current Log should show
-      [Grouwdi-OBS-OptiFlowFG] loaded (version 1.3a)
+      [Grouwdi-OBS-OptiFlowFG] loaded (version 1.2)
+      [Grouwdi-OBS-OptiFlowFG-Dock] loaded (version 1.2)
+   and Docks > Grouwdi's OptiFlowFG opens the dock.
 5. New install only: pan the camera for a few seconds once, so the flow direction is
    calibrated and saved.
 

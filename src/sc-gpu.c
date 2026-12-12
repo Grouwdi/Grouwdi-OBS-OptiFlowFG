@@ -893,6 +893,7 @@ bool sc_gpu_set_flow_targets(struct sc_gpu *g, void *const *tex01, void *const *
 	}
 	if (!cu_ok(g, g->cu.cuCtxPushCurrent(g->ctx), "push context"))
 		return false;
+	unregister_flow_targets(g); /* never leave an earlier set registered */
 	bool ok = true;
 	for (int i = 0; i < n && ok; i++) {
 		g->n_flow_targets = i + 1;

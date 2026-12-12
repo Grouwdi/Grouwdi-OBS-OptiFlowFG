@@ -63,6 +63,7 @@ private:
 
 	DockSource src_;
 	QTimer timer_;
+	QTimer idleStop_; /* stops the GPU readings a while after the dock is hidden */
 	bool watching_ = false;
 	bool stopped_ = false;
 	int gpu_ = 0;

@@ -121,7 +121,12 @@ bool obs_module_load(void)
 	}
 	g_dock = dock;
 	obs_frontend_add_event_callback(on_event, nullptr);
-	obs_log(LOG_INFO, "loaded (version %s)%s", PLUGIN_VERSION,
+#ifdef OPTIFLOWFG_VERSION_LABEL
+	const char *version = OPTIFLOWFG_VERSION_LABEL;
+#else
+	const char *version = PLUGIN_VERSION;
+#endif
+	obs_log(LOG_INFO, "loaded (version %s)%s", version,
 		main_plugin() ? "" : ", main OptiFlowFG plugin not loaded yet");
 	return true;
 }
