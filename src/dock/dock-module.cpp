@@ -5,6 +5,9 @@
  * (see optiflowfg-api.h), so this module never loads anything if the main plugin is missing;
  * the dock then just says so.
  *
+ * Copyright (C) 2026 Grouwdi
+ * Created by Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+ *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation; either version 2 of the License, or
@@ -23,6 +26,7 @@
 #include "dock-widget.hpp"
 
 OBS_DECLARE_MODULE()
+OBS_MODULE_AUTHOR("Grouwdi")
 
 #define DOCK_ID "grouwdi_optiflowfg_dock"
 #define CFG_SECTION "GrouwdiOptiFlowFG"
@@ -82,7 +86,7 @@ static void on_event(enum obs_frontend_event event, void *)
 
 MODULE_EXPORT const char *obs_module_description(void)
 {
-	return "Grouwdi OBS OptiFlowFG dock: Game PC FPS and GPU load";
+	return "Grouwdi OBS OptiFlowFG dock: Game PC FPS and GPU load. Created by Grouwdi, https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG";
 }
 
 MODULE_EXPORT const char *obs_module_name(void)

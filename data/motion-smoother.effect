@@ -1,3 +1,5 @@
+// Copyright (C) 2026 Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+// Part of Grouwdi-OBS-OptiFlowFG. GPL-2.0-or-later, see LICENSE.
 // Grouwdi-OBS-OptiFlowFG - GPU shaders.
 //
 // Interp: renders the frame "alpha" of the way from image0 to image1 using

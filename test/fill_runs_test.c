@@ -1,3 +1,5 @@
+/* Copyright (C) 2026 Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+ * Part of Grouwdi-OBS-OptiFlowFG. GPL-2.0-or-later, see LICENSE. */
 /* Fill-only mode with longer runs of repeated frames ("Fill up to" setting).
  * Feeds runs of 1..5 repeats and checks every decision for each fill limit and delay:
  * a run is filled only when it is no longer than the limit AND the delay can see the

@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+# Part of Grouwdi-OBS-OptiFlowFG. GPL-2.0-or-later, see LICENSE.
 """Cadence-mode tests: irregular frame arrival (repeats) with motion the pan
 check cannot trust (parallax), plus regression on the original cases.
 Smoothness is measured on true content TIME, which works for any motion."""

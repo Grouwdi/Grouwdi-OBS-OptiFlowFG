@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+# Part of Grouwdi-OBS-OptiFlowFG. GPL-2.0-or-later, see LICENSE.
 """Ghosting test: camera pan + static HUD + a character moving the other way
 (occlusion), game 43 fps into 60. Compares the current blend with an
 artifact-aware blend against the true in-between image."""

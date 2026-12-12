@@ -5,6 +5,9 @@
  * dependency, every viewer opens them. Only used for the "Save sample frames"
  * button, so file size is not a concern.
  *
+ * Copyright (C) 2026 Grouwdi
+ * Created by Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+ *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation; either version 2 of the License, or

@@ -1,3 +1,5 @@
+/* Copyright (C) 2026 Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+ * Part of Grouwdi-OBS-OptiFlowFG. GPL-2.0-or-later, see LICENSE. */
 /*
  * Checks that the GPU kernel math (src/kernels/sc-kernels-body.h, run here on the CPU)
  * gives exactly the same results as the CPU versions in sc-flowmath.c.

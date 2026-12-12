@@ -1,3 +1,5 @@
+/* Copyright (C) 2026 Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+ * Part of Grouwdi-OBS-OptiFlowFG. GPL-2.0-or-later, see LICENSE. */
 /*
  * Test harness: runs the real capture-smoother-filter.c against simulated
  * capture streams, with libobs calls stubbed out. Not part of the plugin.

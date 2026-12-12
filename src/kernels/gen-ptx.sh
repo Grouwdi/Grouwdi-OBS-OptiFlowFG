@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright (C) 2026 Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+# Part of Grouwdi-OBS-OptiFlowFG. GPL-2.0-or-later, see LICENSE.
 # Rebuilds ../sc-kernels-ptx.h from sc-kernels.cu. Needs clang with the NVPTX target
 # (any LLVM 14+ build); no CUDA toolkit. sm_75 = Turing, the oldest GPU generation
 # with NVIDIA's optical flow 2.0, so the PTX runs on every GPU the plugin supports.

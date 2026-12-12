@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+# Part of Grouwdi-OBS-OptiFlowFG. GPL-2.0-or-later, see LICENSE.
 import sys, math, numpy as np, cv2
 sys.path.insert(0, '.')
 import ref_smoother as R

@@ -1,3 +1,5 @@
+/* Copyright (C) 2026 Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+ * Part of Grouwdi-OBS-OptiFlowFG. GPL-2.0-or-later, see LICENSE. */
 /* Tests for sc-live.c (the numbers behind the "Game PC FPS" source).
  * Build: gcc -I../src -I<obs>/libobs live_test.c ../src/sc-live.c -lpthread */
 #include <stdio.h>

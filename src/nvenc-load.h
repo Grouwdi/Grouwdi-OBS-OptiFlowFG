@@ -7,6 +7,9 @@
  * loaded at run time; nothing of NVIDIA's ships with the plugin. Only those two hardware
  * engines are measured, not the GPU's 3D/compute load.
  *
+ * Copyright (C) 2026 Grouwdi
+ * Created by Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+ *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation; either version 2 of the License, or

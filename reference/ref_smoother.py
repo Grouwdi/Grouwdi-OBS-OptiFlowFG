@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+# Part of Grouwdi-OBS-OptiFlowFG. GPL-2.0-or-later, see LICENSE.
 """
 CPU reference for the Grouwdi-OBS-OptiFlowFG motion pipeline.
 

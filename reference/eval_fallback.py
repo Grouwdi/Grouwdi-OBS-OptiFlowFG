@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+# Part of Grouwdi-OBS-OptiFlowFG. GPL-2.0-or-later, see LICENSE.
 """Motion fallback check on real sample frames (from the dev "Save sample frames" button).
 
 Usage: python3 eval_fallback.py <samples folder> <set prefix> x0 x1 y0 y1

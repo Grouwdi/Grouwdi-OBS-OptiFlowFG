@@ -11,6 +11,9 @@
  *   sc_gpu_commit()   - tell it whether that frame was new (becomes the reference)
  *   sc_gpu_submit()   - queue work for the frame rendered this tick
  *
+ * Copyright (C) 2026 Grouwdi
+ * Created by Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+ *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation; either version 2 of the License, or

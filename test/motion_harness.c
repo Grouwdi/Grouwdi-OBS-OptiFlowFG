@@ -1,3 +1,5 @@
+/* Copyright (C) 2026 Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+ * Part of Grouwdi-OBS-OptiFlowFG. GPL-2.0-or-later, see LICENSE. */
 /*
  * Runs the real motion-smoother-filter.c against a simulated capture source.
  * OBS graphics calls and the NVIDIA GPU layer (sc-gpu) are replaced with mocks

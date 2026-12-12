@@ -13,6 +13,9 @@
  *     Smoother fills repeats with real motion instead of a 50/50 blend).
  * Results go to the OBS log and to the filter's properties window.
  *
+ * Copyright (C) 2026 Grouwdi
+ * Created by Grouwdi - https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG
+ *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation; either version 2 of the License, or

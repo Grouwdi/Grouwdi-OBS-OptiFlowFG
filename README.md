@@ -1,5 +1,7 @@
 # Grouwdi-OBS-OptiFlowFG
 
+Created by **Grouwdi**.
+
 > Previously named **Grouwdi-OBS-FrameGen**. Version 1.0 was released under that name, so its
 > download files, install folder and log name say `Grouwdi-OBS-FrameGen`. From 1.1 on it's
 > **Grouwdi-OBS-OptiFlowFG**: the 1.1 installer removes the old version and keeps your saved
@@ -758,8 +760,14 @@ The dock reads its numbers from the main plugin through two small exported C fun
 | `build-aux/mingw/` | Release build script |
 | `.github/workflows/` | Windows build for the dock |
 
-## License
+## License and credit
 
-GPL-2.0-or-later. See `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
+Grouwdi-OBS-OptiFlowFG was created by **Grouwdi**.
+Original source: [github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG](https://github.com/Grouwdi/Grouwdi-OBS-OptiFlowFG)
 
-© 2026 Grouwdi
+Copyright (C) 2026 Grouwdi. Licensed under GPL-2.0-or-later. See `LICENSE` and
+`THIRD-PARTY-NOTICES.txt`.
+
+You're free to use, change and share it under the GPL. If you share it or a version you've
+changed, keep the copyright notices (including my name) and the license in it, as the GPL
+requires. A link back to this repo is appreciated.
