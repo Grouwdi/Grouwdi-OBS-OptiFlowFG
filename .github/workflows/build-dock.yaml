@@ -5,6 +5,9 @@ on:
     branches: [dock]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   windows:
     runs-on: windows-2022
@@ -32,3 +35,14 @@ jobs:
           name: dock-windows-x64
           path: out/
           if-no-files-found: error
+
+      - name: Save the DLL to the dock-build branch
+        shell: pwsh
+        run: |
+          git config user.name "Grouwdi"
+          git config user.email "159060927+Grouwdi@users.noreply.github.com"
+          git checkout --orphan dock-build
+          git rm -rf --cached . | Out-Null
+          git add -f out/Grouwdi-OBS-OptiFlowFG-Dock.dll
+          git commit -m "dock build ${{ github.sha }}"
+          git push -f origin dock-build
